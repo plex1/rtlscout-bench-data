@@ -1,0 +1,36 @@
+## Summary
+
+**Final result: PASS, best ADP ≈ 90,629** (`design_v11.v`, eval 22: area 99.38, delay 911.97 ps) vs. starting point 145,429 — a **38% reduction**. Note: my last edit restored `design_v11.v` byte-for-byte to the eval-22 formulation, so the file matches the best-scoring design even though the revert wasn't re-evaluated.
+
+### 1. Approaches tried
+| File | Approach | ADP |
+|---|---|---|
+| `starting_point.v` | product LZ count + two barrel shifters + separate subnormal path | 145,429 |
+| `design_v1.v`/`v2.v` | pre-normalize subnormal inputs (CLZ+shifter before multiplier), single funnel shift | 140,124 / 121,076 |
+| `design_v3.v` | raw product, shift from exponent only | **FAIL** (fundamentally unsound) |
+| `design_v4.v` | raw product + input-parallel shift control, 12-bit window + conditional 1-bit realign | 101,932 |
+| `design_v5.v` | carry-save exponent/shift control, in-shift sticky accumulation | 101,140 |
+| `design_v6.v` | deep-subnormal bypass ⇒ 4-stage main funnel; parallel dual rounding | 97,945 |
+| `design_v8.v`/`v9.v` | `eas = ea\|eaz`, direct-encoded constants, early output mux selects | 97,388 / 94,860 |
+| `design_v10.v` | explicit Booth radix-4 + Wallace + Kogge-Stone (sign-extension XORs) | 96,343 |
+| **`design_v11.v`** | Booth with **sign-bit trick** + disjoint +1 vector + folded constant K, KS adder | **90,629** |
+
+### 2. Highest-impact optimizations
+- **Removing the product LZ counter and left shifter** (v1→v4): compute the shift amount entirely from *inputs* (`D = E0−16` via CSA, `u_sub`/`u_norm` via CSA with folded constants) so it resolves in parallel with the multiplier. Biggest single win (~140k→102k).
+- **Deep-subnormal bypass** (v6): when `esum≤10` the result exponent is always 0 and the fraction ≤64, handled by a narrow 7-bit shifter. This bounded the main funnel to `u∈[0,15]` → **4 stages instead of 5**.
+- **Booth sign-bit trick** (v11): `~ng` at bit 12+2i, disjoint `cv` of `ng` at bit 2i, constant `K=0x2AB000`. Replacing 23-bit sign-extension XORs with one hot bit per row cut delay 936→912 *and* area.
+- **In-shift sticky accumulation**: OR-reduce only the bits leaving each funnel stage (excluding the new guard bit) — sticky ready ~1 gate after the last stage instead of a 4-level tree.
+- **Early output-mux selects**: `ovf` folded into `expc`/`fracc` so the final 16-bit mux selects on `nanx/infx/deep` only.
+
+### 3. Regressions / failures
+- `design_v3.v`: unsound — with raw significands the shift can be negative and normal-vs-subnormal needs the product's leading position. The fix was the `L = lz+1` per-subnormal-operand accounting in v4.
+- `design_v7.v` (102k): shared 13-bit incrementer + `qnz` masking cost more than saved.
+- Overflow-candidate precompute (96.6k) and the 4-way `expn` mux both regressed — extra mux levels beat the saved compare depth.
+- `target_delay=1200` gave 101k (worse); 500 was best throughout.
+- Repeated off-by-one bugs: subnormal alignment (`lz` vs `lz+1`), funnel bit indices, sticky windows, `K` constant. Each cost an evaluation.
+
+### 4. Lessons / next time
+- **Derive the scaling algebra on paper first** (value = P·2^(E0−50), guard/sticky indices) before writing RTL — most wasted steps were index/off-by-one errors, not synthesis issues.
+- Prefer **pushing work off the multiplier's input path** over shrinking the multiplier; control logic computed in parallel is nearly free in delay.
+- Case-splitting on an *early* input predicate (deep-subnormal) to shrink the main shifter was more valuable than any adder restructuring.
+- Next steps I'd try: fold the `+rnd` incrementers into the funnel's last stage; try Brent-Kung instead of Kogge-Stone (lower area, similar depth at 22 bits); explore a radix-8 Booth (4 rows) to shorten the CSA tree; and re-check `target_delay` around 700–900 ps on v11 specifically.

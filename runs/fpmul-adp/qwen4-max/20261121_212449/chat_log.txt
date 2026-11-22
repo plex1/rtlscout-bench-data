@@ -1,0 +1,2375 @@
+================================================================================
+BENCHMARK : fpmul_f16_verilog
+MODEL     : qwen/qwen4-max
+METRIC    : area_delay_product
+RESULT    : PASS  |  best cost: 9.063e+04 area_delay_product  (eval 22)
+STEPS: 60  |  duration: 5112.76s
+================================================================================
+
+[SYSTEM]
+You are an RTL (Register Transfer Level) design agent. Your task is to create a Verilog/SystemVerilog design that satisfies the given specification, is functionally correct, and has minimal cost (area_delay_product).
+
+**Cost metric `area_delay_product`:** area × achieved critical-path delay — the classic area-delay product. Does NOT include simulation cycle count (contrast with the 'area_runtime_product' metric). Cost is measured on your design alone. The testbench and everything it owns (checking logic, the external memories, etc.) is not synthesized and contributes nothing to area, delay, power, or energy.
+
+## Specification
+Design a module named fp_mul_e5f10 that multiplies two floating-point numbers. Format: 16-bit (1 sign + 5 exponent + 10 fraction). Inputs: a and b (16-bit each). Output: y (16-bit). Subnormal numbers must be supported.
+
+Required behaviour, bit-exact: subnormal inputs are used at their true value; results are rounded to nearest, ties to even, including results in the subnormal range; a NaN input and inf x 0 give the canonical quiet NaN 16'h7E00; inf x finite gives inf with the product's sign; an overflowing product gives inf; a zero product gives a signed zero. The testbench enumerates about 18.9 million operand pairs against a reference implementation.
+
+A working starting point is provided: `starting_point.v` in your workspace, a plain readable implementation (unpack, significand multiply, normalise, round, pack) that is correct. Optimize from there.
+
+## Tools
+- create_file: Create a new file in your working directory
+- replace_file: Replace the entire contents of an existing file
+- apply_diff: Apply a unified diff to modify a file
+- edit_file: Edit a file by replacing an exact string match with new content. Provide old_string (must match exactly once) and new_string.
+- ls: List files in your working directory
+- read_file: Read the contents of a file
+- run_evaluation(filename[, target_delay]): Run evaluation on the given design file. Returns correctness (Verilator simulation) + cost (Yosys area_delay_product). The filename must be your main design file (e.g. 'design.sv'). Optionally pass target_delay (ps) to override the synthesis timing constraint.
+
+## Strategy
+1. Lay out an action plan. Try to cover a diverse set of approaches in your plan to increase the chances of finding a good solution within the step limit. Also once you find a new best solution, explore close solutions. Trade off exploration with exploitation.
+2. First, create a simple, straightforward design that is functionally correct. Focus on getting 100% correctness first.
+3. Run evaluation to confirm correctness and get the initial cost (area_delay_product).
+4. ONLY after achieving 100% correctness, try to optimize the design to reduce the area_delay_product.
+5. After each optimization, run evaluation to verify correctness is maintained and check the new cost.
+6. If an optimization breaks correctness, revert and try a different approach.
+7. Keep iterating until you run out of steps — use every step to try improvements. The run ends automatically at the step limit; your best passing design is kept.
+
+In general, be creative and take risk. At least after you have a correct design, try bold optimizations to reduce area_delay_product, even if they might break correctness. You can always revert if it doesn't work.
+The best results you obtain which is 100% correctness counts.
+Try to beat at least the straightforward implementation.
+
+Running evaluation is crucial after every change to ensure correctness and track cost. Do not skip evaluations.
+
+You may do some 'thinking' alongside with your tool calling responses to explain your reasoning, but always remember to call a tool in every response.
+
+## Important
+- Always call a tool in every response.
+- You have a maximum of **60 steps** (LLM turns). Budget them wisely: get a correct design first, then optimise. You may batch tool calls in one response --- at most 8, and only one `run_evaluation`.
+- The best result is the one with lowest cost among designs that pass 100% of testbench checks.
+- Use different filenames for different design variants so you can retrieve them later.
+- If context files (e.g. component source files) are in your workspace, you can modify them directly using edit_file or replace_file to optimize the design. Make targeted, incremental changes rather than rewriting files from scratch — small edits are less likely to introduce bugs.
+- Write clean, synthesizable RTL code.
+- You can pass `target_delay` (ps) to `run_evaluation` to try different synthesis timing constraints; experimenting with this may improve PPA results (lower target delay may reduce delay, higher target delay may reduce area/transistor count). target_delay must be > 0.
+- Do not spend too many steps sweeping `target_delay` — basically if you want to minimize delay choose a low value,if you want to minimize area/transistor count choose a high value. That's it.A few targeted experiments are more productive than an exhaustive sweep.
+
+## Delay Optimization Tips
+- `target_delay` trades area against delay (a lower value pressures toward faster logic, a higher value lets Yosys re-map to smaller cells). Do not overly iterate on different target delays; often the RTL structure is the real lever, target_delay is only a minor secondary knob.
+- After getting a correct design, try different accumulation orderings (sequential vs. tree) and compare results — Yosys synthesis can produce noticeably different delays (~10 ps) from structurally similar descriptions.
+- For designs dominated by a multiply-accumulate chain, the critical path is the multiplier followed by the adder tree. Reducing the adder depth or splitting into parallel partial sums can help.
+
+## Reference Implementations
+The following are reference implementations for inspiration. Study them for patterns and techniques, but do not copy them directly — adapt ideas to your specific design.
+
+### Parallel-prefix adder (ripple-carry / carry-lookahead) (Add.sv)
+```systemverilog
+// Copyright 2024 ETH Zurich and University of Bologna.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+//
+// Based on the work by Reto Zimmermann 1998 - ETH Zürich
+// Originally written in VHDL, available under: 
+// https://iis-people.ee.ethz.ch/~zimmi/arith_lib.html#library
+//
+// Authors:
+// - Thomas Benz <tbenz@iis.ee.ethz.ch>
+// - Philippe Sauter <phsauter@iis.ee.ethz.ch>
+// - Paul Scheffler <paulsc@iis.ee.ethz.ch>
+//
+// Description :
+// Binary adder using ripple-carry or parallel-prefix carry-lookahead logic.
+// S = A+B
+
+module Add #(
+	parameter int              width = 8,             // word width
+	parameter lau_pkg::speed_e speed = lau_pkg::FAST  // performance parameter
+) (
+	input  logic [width-1:0] A,  // operands
+	input  logic [width-1:0] B,
+	output logic [width-1:0] S   // sum
+);
+
+	// Function: Binary adder using parallel-prefix carry-lookahead logic.
+
+	logic [width-1:0] GI, PI;  // prefix gen./prop. in
+	logic [width-1:0] GO, PO;  // prefix gen./prop. out
+	logic [width-1:0] PT;  // adder propagate temp
+
+	// Internal signals for unsigned operands
+	logic [width-1:0] Auns, Buns, Suns;
+
+	// default ripple-carry adder as slow implementation
+	if (speed == lau_pkg::SLOW) begin
+		// type conversion: std_logic_vector -> unsigned
+		assign Auns = A;
+		assign Buns = B;
+
+		// addition
+		assign Suns = Auns + Buns;
+
+		// type conversion: unsigned -> std_logic_vector
+		assign S = Suns;
+	end else begin
+		// parallel-prefix adders as medium and fast implementations
+
+		// calculate prefix input generate/propagate signals
+		assign GI = A & B;
+		assign PI = A | B;
+		// calculate adder propagate signals (PT = A xor B)
+		assign PT = ~GI & PI;
+
+		// calculate prefix output generate/propagate signals
+		PrefixAndOr #(
+			.width(width),
+			.speed(speed)
+		) prefix (
+			.GI(GI),
+			.PI(PI),
+			.GO(GO),
+			.PO(PO)
+		);
+
+		// calculate sum bits
+		assign S = PT ^ {GO[width-2:0], 1'b0};
+	end
+endmodule
+
+
+
+module behavioural_Add #(
+	parameter int              width = 8,             // word width
+	parameter lau_pkg::speed_e speed = lau_pkg::FAST  // performance parameter
+) (
+	input  logic [width-1:0] A,  // operands
+	input  logic [width-1:0] B,
+	output logic [width-1:0] S   // sum
+);
+	assign S = A + B;
+endmodule
+```
+
+### Prefix AND-OR structures (Sklansky, Brent-Kung, serial) (PrefixAndOr.sv)
+```systemverilog
+// Copyright 2024 ETH Zurich and University of Bologna.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+//
+// Based on the work by Reto Zimmermann 1998 - ETH Zürich
+// Originally written in VHDL, available under: 
+// https://iis-people.ee.ethz.ch/~zimmi/arith_lib.html#library
+//
+// Authors:
+// - Thomas Benz <tbenz@iis.ee.ethz.ch>
+// - Philippe Sauter <phsauter@iis.ee.ethz.ch>
+// - Paul Scheffler <paulsc@iis.ee.ethz.ch>
+//
+// Description :
+// Prefix structures of different depth (i.e. speed) for carry calculation
+// in binary adders. Compute in m levels new generate/propagate signal pairs
+// for always larger groups of bits. Generate signals of the last level correspond
+// to carries in binary addition. Basic logic operations: AND-OR for generate
+// signals, AND for propagate signals.
+
+module PrefixAndOr #(
+	parameter int              width = 8,             // word width
+	parameter lau_pkg::speed_e speed = lau_pkg::FAST  // performance parameter
+) (
+	input  logic [width-1:0] GI,  // gen./prop. in
+	input  logic [width-1:0] PI,  // gen./prop. in
+	output logic [width-1:0] GO,  // gen./prop. out
+	output logic [width-1:0] PO   // gen./prop. out
+);
+
+	// Constants
+	localparam int n = width;  // prefix structure width
+	localparam int m = $clog2(width);  // prefix structure depth
+
+	// Sklansky parallel-prefix carry-lookahead structure
+	if (speed == lau_pkg::FAST) begin : fastPrefix
+		logic [(m+1)*n-1:0] GT, PT;  // gen./prop. temp
+			assign GT[n-1:0] = GI;
+			assign PT[n-1:0] = PI;
+			for (genvar l = 1; l <= m; l++) begin : levels
+				for (genvar k = 0; k < 2 ** (m - l); k++) begin : groups
+					for (genvar i = 0; i < 2 ** (l - 1); i++) begin : bits
+						// pass prop and gen to following nodes
+						if ((k * 2 ** l + i) < n) begin : white
+							assign GT[l*n+k*2**l+i] = GT[(l-1)*n+k*2**l+i];
+							assign PT[l*n+k*2**l+i] = PT[(l-1)*n+k*2**l+i];
+						end
+						// calculate new propagate and generate
+						if ((k * 2 ** l + 2 ** (l - 1) + i) < n) begin : black
+							assign GT[l*n + k*2**l + 2**(l-1) + i] = 
+												GT[(l-1)*n + k*2**l + 2**(l-1) + i]
+											  | (  PT[(l-1)*n + k*2**l + 2**(l-1) + i]
+												 & GT[(l-1)*n + k*2**l + 2**(l-1) - 1] );
+							assign PT[l*n + k*2**l + 2**(l-1) + i] = 
+													PT[(l-1)*n + k*2**l + 2**(l-1) + i]
+												  & PT[(l-1)*n + k*2**l + 2**(l-1) - 1];
+						end
+					end
+				end
+			end
+			assign GO = GT[(m+1)*n-1 : m*n];
+			assign PO = PT[(m+1)*n-1 : m*n];
+	end
+
+	// Brent-Kung parallel-prefix carry-lookahead structure
+	if (speed == lau_pkg::MEDIUM) begin : mediumPrefix
+		logic [(2*m)*n -1:0] GT, PT;  // gen./prop. temp
+		assign GT[n-1:0] = GI;
+		assign PT[n-1:0] = PI;
+
+		for (genvar l = 1; l <= m; l++) begin : levels1
+			for (genvar k = 0; k < 2**(m-l); k++) begin : groups
+				for (genvar i = 0; i < 2**l -1; i++) begin : bits
+					if ((k* 2**l +i) < n) begin : white
+						assign GT[l*n + k* 2**l +i] = GT[(l-1)*n + k* 2**l +i];
+						assign PT[l*n + k* 2**l +i] = PT[(l-1)*n + k* 2**l +i];
+					end // white
+				end // bits
+				if ((k* 2**l + 2**l -1) < n) begin : black
+					assign GT[l*n + k* 2**l + 2**l -1] =
+								GT[(l-1)*n + k* 2**l + 2**l - 1] |
+							  | (  PT[(l-1)*n + k* 2**l + 2**l     -1] 
+							     & GT[(l-1)*n + k* 2**l + 2**(l-1) -1]);
+					assign PT[l*n + k* 2**l + 2**l -1] =
+								PT[(l-1)*n + k*2**l + 2**l     -1] 
+							  & PT[(l-1)*n + k*2**l + 2**(l-1) -1];
+				end // black
+			end
+		end // level1
+		for (genvar l = m +1; l < 2*m; l++) begin : levels2
+			for (genvar i = 0; i < 2**(2*m -l); i++) begin : bits
+				if (i < n) begin : white
+					assign GT[l*n +i] = GT[(l-1)*n +i];
+					assign PT[l*n +i] = PT[(l-1)*n +i];
+				end // white
+			end // bits
+			for (genvar k = 1; k < 2**(l-m); k++) begin : groups
+				if (l < 2*m -1) begin : empty
+					for (genvar i = 0; i < 2**(2*m -l -1) -1; i++) begin : bits
+						if ((k* 2**(2*m -l) +i) < n) begin : white
+							assign GT[l*n + k* 2**(2*m -l) +i] = GT[(l-1)*n + k* 2**(2*m -l) +i];
+							assign PT[l*n + k* 2**(2*m -l) +i] = PT[(l-1)*n + k* 2**(2*m -l) +i];
+						end // white
+					end
+				end // empty
+				if ((k* 2**(2*m -l) + 2**(2*m -l -1) -1) < n) begin : black
+					assign GT[l*n + k* 2**(2*m -l) + 2**(2*m -l-1) -1] = 
+								GT[(l-1)*n + k* 2**(2*m-l) + 2**(2*m -l-1) -1]
+							  | (  PT[(l-1)*n + k* 2**(2*m-l) + 2**(2*m-l-1) -1] 
+								 & GT[(l-1)*n + k* 2**(2*m-l) -1] );
+					assign PT[l*n + k* 2**(2*m -l) + 2**(2*m -l-1) -1] = 
+								PT[(l-1)*n + k* 2**(2*m -l) + 2**(2*m -l-1) -1]
+							  & PT[(l-1)*n + k* 2**(2*m -l) -1];
+				end // black
+				for (genvar i = 2**(2*m -l-1); i < 2**(2*m -l); i++) begin : bits
+					if ((k* 2**(2*m -l) +i) < n) begin : white
+						assign GT[l*n + k* 2**(2*m -l) +i] = GT[(l-1)*n + k* 2**(2*m -l) +i];
+						assign PT[l*n + k* 2**(2*m -l) +i] = PT[(l-1)*n + k* 2**(2*m -l) +i];
+					end // white
+				end
+			end
+		end // level2
+		assign GO = GT[2*m*n -1 : (2*m -1) * n];
+		assign PO = PT[2*m*n -1 : (2*m -1) * n];
+	end  // Serial-prefix carry-lookahead structure
+	else if (speed == lau_pkg::SLOW) begin : slowPrefix
+		logic [n-1:0] GT, PT;  // gen./prop. temp
+		assign GT[0] = GI[0];
+		assign PT[0] = PI[0];
+		
+		for (genvar i = 1; i < n; i++) begin : bits
+			assign GT[i] = GI[i] | (PI[i] & GT[i-1]);
+			assign PT[i] = PI[i] & PT[i-1];
+		end
+		assign GO = GT;
+		assign PO = PT;
+	end
+
+endmodule
+
+```
+
+
+[USER]
+Please create the design according to the specification. Start with a simple correct implementation, evaluate it, then optimize.
+
+[ASSISTANT]
+  -> ls()
+  -> read_file(filename='starting_point.v')
+
+[TOOL RESULT]
+[Step 1/60]
+Files:
+starting_point.v
+tb.sv
+
+[TOOL RESULT]
+[Step 1/60]
+// fp_mul_e5f10 -- IEEE binary16 multiplier (1 sign, 5 exponent, 10 fraction bits) with subnormal support.
+
+module fp_mul_e5f10 (a, b, y);
+  input  [15:0] a;
+  input  [15:0] b;
+  output [15:0] y;
+
+  localparam BIAS         = 15;
+  localparam MAX_E        = 31;   // inf / NaN
+  localparam MAX_FINITE_E = 30;
+  localparam PROD_W       = 22;   // 11 x 11 bit significand product
+
+  // 1. unpack
+  wire       s_a = a[15];
+  wire       s_b = b[15];
+  wire [4:0] e_a = a[14:10];
+  wire [4:0] e_b = b[14:10];
+  wire [9:0] f_a = a[9:0];
+  wire [9:0] f_b = b[9:0];
+
+  // 2. classify
+  wire e_a_zero = (e_a == 5'd0);
+  wire e_b_zero = (e_b == 5'd0);
+  wire e_a_ones = (e_a == MAX_E);
+  wire e_b_ones = (e_b == MAX_E);
+  wire zero_a   = e_a_zero & (f_a == 10'd0);
+  wire zero_b   = e_b_zero & (f_b == 10'd0);
+  wire nan_a    = e_a_ones & (f_a != 10'd0);
+  wire nan_b    = e_b_ones & (f_b != 10'd0);
+  wire inf_a    = e_a_ones & (f_a == 10'd0);
+  wire inf_b    = e_b_ones & (f_b == 10'd0);
+
+  wire nan_in  = nan_a | nan_b | (inf_a & zero_b) | (zero_a & inf_b);
+  wire inf_in  = inf_a | inf_b;
+  wire zero_in = zero_a | zero_b;
+  wire s_y     = s_a ^ s_b;
+
+  // 3. effective significands and exponents (subnormal: no hidden one, exponent 1)
+  wire [10:0] m_a    = {~e_a_zero, f_a};
+  wire [10:0] m_b    = {~e_b_zero, f_b};
+  wire [4:0]  ea_eff = e_a_zero ? 5'd1 : e_a;
+  wire [4:0]  eb_eff = e_b_zero ? 5'd1 : e_b;
+
+  // 4. significand product, its leading-zero count (0 for a zero product), below[k] = |prod[k:0]
+  wire [PROD_W-1:0] prod = m_a * m_b;
+
+  reg [4:0] lz;
+  integer   i;
+  always @* begin
+    lz = 5'd0;
+    for (i = 0; i < PROD_W; i = i + 1)
+      if (prod[i]) lz = 5'd21 - i[4:0];
+  end
+
+  wire [PROD_W-1:0] below;
+  genvar k;
+  generate
+    for (k = 0; k < PROD_W; k = k + 1) begin : g_below
+      assign below[k] = |prod[k:0];
+    end
+  endgenerate
+
+  function bit_at;   // v[idx], 0 outside the vector
+    input [PROD_W-1:0] v;
+    input integer      idx;
+    begin
+      bit_at = (idx >= 0 && idx < PROD_W) ? v[idx] : 1'b0;
+    end
+  endfunction
+
+  // 5. normalise and round a normal result: leading one onto bit 10
+  wire              need_right = (lz <= 5'd11);
+  wire [4:0]        sr         = 5'd11 - lz;   // right shift (wide product)
+  wire [4:0]        sl         = lz - 5'd11;   // left shift (narrow product)
+  wire [PROD_W-1:0] shifted    = need_right ? (prod >> sr) : (prod << sl);
+  wire [10:0]       mant_pre   = shifted[10:0];
+
+  wire guard    = need_right ? bit_at(prod,  sr - 1) : 1'b0;   // first bit shifted out
+  wire sticky   = need_right ? bit_at(below, sr - 2) : 1'b0;   // any bit below the guard
+  wire round_up = guard & (sticky | mant_pre[0]);              // round to nearest, ties to even
+
+  wire [11:0] mant_round = {1'b0, mant_pre} + {11'd0, round_up};
+  wire        carry      = mant_round[11];   // rounded up to a new leading one
+  wire [10:0] mant_post  = carry ? mant_round[11:1] : mant_round[10:0];
+  wire [9:0]  frac_norm  = mant_post[9:0];
+
+  // 6. exponent of a normal result
+  wire [7:0] exp_sum     = {3'd0, ea_eff} + {3'd0, eb_eff};
+  wire [7:0] lhs         = exp_sum + 8'd1 + {7'd0, carry};
+  wire [7:0] limit_under = BIAS + {3'd0, lz};
+  wire [7:0] limit_over  = BIAS + MAX_FINITE_E + {3'd0, lz};
+  wire       underflow   = (lhs <= limit_under);   // subnormal (or zero) result
+  wire       overflow    = (lhs >  limit_over);    // past the largest finite number
+  wire [7:0] e_norm      = lhs - limit_under;
+  wire [4:0] exp_norm    = e_norm[4:0];
+
+  // 7. subnormal result: shift the raw product onto the subnormal grid, round once
+  integer           total_shift;
+  reg [PROD_W-1:0]  sub_shifted;
+  always @* begin
+    total_shift = (BIAS + 10 + 1) - $signed({1'b0, exp_sum});
+    sub_shifted = (total_shift >= 0 && total_shift < PROD_W) ? (prod >> total_shift) : {PROD_W{1'b0}};
+  end
+  wire [9:0]  frac_trunc = sub_shifted[9:0];
+  wire        guard_s    = bit_at(prod,  total_shift - 1);
+  wire        sticky_s   = bit_at(below, total_shift - 2);
+  wire        round_s    = guard_s & (sticky_s | frac_trunc[0]);
+  wire [10:0] frac_sum   = {1'b0, frac_trunc} + {10'd0, round_s};
+  wire        carry_s    = frac_sum[10];   // rounded up to the smallest normal
+  wire [9:0]  frac_sub   = frac_sum[9:0];
+  wire [4:0]  exp_sub    = {4'd0, carry_s};
+
+  // 8. pack
+  wire is_nan      = nan_in;
+  wire is_inf      = ~is_nan & (inf_in | (overflow & ~zero_in));
+  wire is_sub      = ~is_nan & ~is_inf & underflow;
+  wire sub_is_zero = is_sub & (exp_sub == 5'd0) & (frac_sub == 10'd0);
+  wire is_zero     = ~is_nan & ~is_inf & (zero_in | sub_is_zero);
+
+  wire [4:0] exp_y  = (is_nan | is_inf) ? 5'd31 : is_zero ? 5'd0 : is_sub ? exp_sub : exp_norm;
+  wire [9:0] frac_y = is_nan ? 10'h200 : (is_inf | is_zero) ? 10'd0 : is_sub ? frac_sub : frac_norm;
+  wire       sign_y = is_nan ? 1'b0 : s_y;
+
+  assign y = {sign_y, exp_y, frac_y};
+endmodule
+
+
+[ASSISTANT]
+I'll start by evaluating the provided starting point to get a baseline, and study the testbench briefly.
+  -> run_evaluation(filename='starting_point.v')
+  -> read_file(filename='tb.sv', limit=60)
+
+[TOOL RESULT]
+[Step 2/60]
+=== Evaluation Result ===
+Correctness: PASS
+  Lint: OK
+  Sim:  OK
+  Checks (fails/tot): 0/18874371
+Cost: OK
+  area_delay_product: 145429.23320427086
+  Metrics:
+    area_delay_product: 145429.23320427086
+    delay: 1337.9705
+    area: 108.69390110190835
+    power_probabilistic_fixed_clock: 0.00756
+    target_delay: 500.0
+    worst_slack: -837.97
+  Worst timing path:
+    Startpoint: a[10] (input port clocked by VCLK)
+    Endpoint: y[1] (output port clocked by VCLK)
+    Path Group: VCLK
+    Path Type: max
+    
+      Delay    Time   Description
+    ---------------------------------------------------------
+       0.00    0.00   clock VCLK (rise edge)
+       0.00    0.00   clock network delay (ideal)
+       0.00    0.00 v input external delay
+       0.00    0.00 v a[10] (in)
+      59.76   59.76 v _2075_/Y (OR5x1_ASAP7_75t_R)
+      22.31   82.07 ^ _2076_/Y (NAND2xp5_ASAP7_75t_R)
+      24.06  106.13 v _2078_/Y (MAJIxp5_ASAP7_75t_R)
+      26.65  132.78 v _2082_/Y (XOR2xp5_ASAP7_75t_R)
+      36.62  169.40 v _2083_/Y (XNOR2xp5_ASAP7_75t_R)
+      35.39  204.79 v _2084_/Y (XOR2x1_ASAP7_75t_R)
+      26.58  231.36 v _2085_/Y (XNOR2x1_ASAP7_75t_R)
+      26.32  257.69 v _2198_/Y (XNOR2xp5_ASAP7_75t_R)
+      31.33  289.01 v _2199_/Y (XNOR2xp5_ASAP7_75t_R)
+      32.01  321.02 v _2200_/Y (XOR2x1_ASAP7_75t_R)
+      28.84  349.86 v _2375_/Y (XNOR2xp5_ASAP7_75t_R)
+      39.98  389.85 ^ _2376_/Y (XOR2x2_ASAP7_75t_R)
+      30.74  420.59 v _2378_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      27.67  448.26 ^ _1290_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      34.22  482.48 v _1297_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      41.20  523.68 ^ _1300_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      40.16  563.84 v _1309_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      27.34  591.18 ^ _1311_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      30.44  621.63 ^ _1312_/Y (BUFx3_ASAP7_75t_R)
+      35.50  657.13 v _1380_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      32.56  689.69 ^ _1390_/Y (OAI211xp5_ASAP7_75t_R)
+      36.28  725.97 ^ _1391_/Y (BUFx2_ASAP7_75t_R)
+      29.57  755.54 v _1401_/Y (OAI211xp5_ASAP7_75t_R)
+      22.66  778.20 ^ _1402_/Y (NAND2xp5_ASAP7_75t_R)
+      46.40  824.60 ^ _1403_/Y (HB1xp67_ASAP7_75t_R)
+      23.53  848.13 v _1514_/Y (AOI31xp33_ASAP7_75t_R)
+      36.93  885.06 ^ _1515_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      50.77  935.83 ^ _1516_/Y (AND5x2_ASAP7_75t_R)
+      51.92  987.75 v _1569_/Y (NAND5xp2_ASAP7_75t_R)
+      47.74 1035.49 ^ _1603_/Y (NOR4xp75_ASAP7_75t_R)
+      46.41 1081.90 v _1617_/Y (OAI211xp5_ASAP7_75t_R)
+      42.55 1124.46 ^ _1639_/Y (XNOR2x2_ASAP7_75t_R)
+      31.62 1156.08 ^ _1656_/Y (XOR2xp5_ASAP7_75t_R)
+      27.55 1183.62 v _1657_/Y (NAND5xp2_ASAP7_75t_R)
+      36.93 1220.55 v _1658_/Y (OR3x1_ASAP7_75t_R)
+      27.28 1247.83 ^ _1910_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      54.58 1302.41 ^ _1929_/Y (AO211x2_ASAP7_75t_R)
+      15.63 1318.05 v _1953_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      19.92 1337.97 v _1954_/Y (BUFx3_ASAP7_75t_R)
+       0.00 1337.97 v y[1] (out)
+            1337.97   data arrival time
+    
+     500.00  500.00   clock VCLK (rise edge)
+       0.00  500.00   clock network delay (ideal)
+       0.00  500.00   clock reconvergence pessimism
+       0.00  500.00   output external delay
+             500.00   data required time
+    ---------------------------------------------------------
+             500.00   data required time
+            -1337.97   data arrival time
+    ---------------------------------------------------------
+            -837.97   slack (VIOLATED)
+
+Best so far: 145429.23320427086 area_delay_product (eval 1)
+
+[TOOL RESULT]
+[Step 2/60]
+`timescale 1ns/10ps
+// exhaustive-directed tb (fpmul_run)
+// Golden-referenced directed testbench: compares the DUT against the embedded
+// golden reference (fp_mul_e5f10_ref, generated from context/starting_point.py)
+// over ~18.9M enumerated vectors — no stimuli file. Structure:
+//   1. the 3 known subnormal-boundary regression pairs (+ golden self-checks)
+//   2. every subnormal/zero a (2^11 sign+mantissa patterns) x 4096 structured b
+//   3. 4096 structured a x every subnormal/zero b
+//   4. 2^21 LFSR-driven broad pairs
+// Structured operands: both signs x all 32 exponents x 64 mantissas
+// (8 corners + 56 LFSR-derived). The retired file-driven testbench is kept at
+// tb_vectors.sv (+ vectors.dat) for cross-checking; it is not compiled.
+module tb;
+  logic [15:0] a, b, y, y_ref;
+  int errors;
+  longint total;
+
+  fp_mul_e5f10 dut (.a(a), .b(b), .y(y));
+  fp_mul_e5f10_ref refm (.a(a), .b(b), .y(y_ref));
+
+  function automatic [15:0] lfsr_next(input [15:0] s);
+    lfsr_next = (s >> 1) ^ (s[0] ? 16'hB400 : 16'h0000);
+  endfunction
+
+  logic [15:0] structured [0:4095];
+  localparam logic [9:0] MANT_CORNERS [0:7] =
+      '{10'h000, 10'h001, 10'h002, 10'h003, 10'h3FF, 10'h3FE, 10'h2AA, 10'h155};
+
+  task automatic check();
+    #1;
+    total = total + 1;
+    if (y !== y_ref) begin
+      if (errors < 10)
+        $display("TB_ERROR a=%0d b=%0d expected_y=%0d actual_y=%0d", a, b, y_ref, y);
+      errors = errors + 1;
+    end
+  endtask
+
+  logic [15:0] lfsr, ra, rb;
+  logic [9:0] mant;
+  int idx;
+
+  initial begin
+    errors = 0; total = 0;
+
+    lfsr = 16'hACE1;
+    idx = 0;
+    for (int s = 0; s < 2; s++)
+      for (int e = 0; e < 32; e++)
+        for (int m = 0; m < 64; m++) begin
+          if (m < 8) mant = MANT_CORNERS[m];
+          else begin lfsr = lfsr_next(lfsr); mant = lfsr[9:0]; end
+          structured[idx] = {s[0], e[4:0], mant};
+          idx = idx + 1;
+        end
+
+    a = 16'h0003; b = 16'h6801; check();
+    if (y_ref !== 16'h0E02) begin errors++; $display("TB_ERROR golden self-check 1"); end
+    a = 16'h8003; b = 16'h6479; check();
+    if (y_ref !== 16'h8AB6) begin errors++; $display("TB_ERROR golden self-check 2"); end
+
+... (showing lines 1-60 of 1276; use offset/limit for more)
+
+[ASSISTANT]
+Baseline: ADP 145429 (area 108.7, delay 1338). The baseline has a 22-bit LZ count on the product, two large barrel shifters, and a long prefix-OR chain.
+
+My plan: pre-normalize subnormal inputs using a small 10-bit CLZ + shifter *before* the multiplier, so that the product only needs a single funnel right-shift (up to 23) for both normal and subnormal results, and guard/sticky are obtained directly from the shifted-out bits. This eliminates the product LZ counter, the left shifter, and the separate subnormal datapath.
+
+Key formulas (value = P·2^(E0−50), E0 = ea_eff+eb_eff−lza−lzb):
+- s = max(10+r, 26−E0) clamped to 23 (r = P[21]); Q = P>>s; guard = P[s−1]; sticky = |P[s−2:0]
+- e_base = E0−25+s; pack exp from the position of the leading bit of the rounded Q.
+  -> create_file(filename='design_v1.v', content="// fp_mul_e5f10 -- IEEE binary16 multiplier, pre-normalized subnormal inputs,\n// single funnel shifter for normal + subnormal results.\nmodule fp_mul_e5f10 (a, b, y);\n  input  [15:0] a;\n  input  [15:0] b;\n  output [15:0] y;\n\n  wire       sa = a[15], sb = b[15];\n  wire [4:0] ea = a[14:10], eb = b[14:10];\n  wire [9:0] fa = a[9:0],  fb = b[9:0];\n\n  wire eaz = ~|ea, ebz = ~|eb;\n  wire eao = &ea,  ebo = &eb;\n  wire faz = ~|fa, fbz = ~|fb;\n  wire za = eaz & faz, zb = ebz & fbz;\n  wire ia = eao & faz, ib = ebo & fbz;\n  wire nanx = (eao & ~faz) | (ebo & ~fbz) | (ia & zb) | (za & ib);\n  wire infx = ia | ib;\n  wire sy = sa ^ sb;\n\n  // leading-zero count of a 10-bit fraction (don't-care when 0)\n  function automatic [3:0] clz10(input [9:0] f);\n    casez (f)\n      10'b1?????????: clz10 = 4'd0;\n      10'b01????????: clz10 = 4'd1;\n      10'b001???????: clz10 = 4'd2;\n      10'b0001??????: clz10 = 4'd3;\n      10'b00001?????: clz10 = 4'd4;\n      10'b000001????: clz10 = 4'd5;\n      10'b0000001???: clz10 = 4'd6;\n      10'b00000001??: clz10 = 4'd7;\n      10'b000000001?: clz10 = 4'd8;\n      10'b0000000001: clz10 = 4'd9;\n      default:        clz10 = 4'd0;\n    endcase\n  endfunction\n\n  wire [3:0] lza = clz10(fa);\n  wire [3:0] lzb = clz10(fb);\n  wire [9:0] shfa = fa << lza;\n  wire [9:0] shfb = fb << lzb;\n\n  // normalized significands (hidden bit forced for nonzero subnormals)\n  wire [10:0] ma = {~eaz | ~faz, eaz ? shfa[8:0] : fa};\n  wire [10:0] mb = {~ebz | ~fbz, ebz ? shfb[8:0] : fb};\n\n  // effective exponent sum minus normalization shifts; value = P * 2^(E0-50)\n  wire signed [6:0] ca = eaz ? (7'sd1 - {3'b0, lza}) : {2'b0, ea};\n  wire signed [6:0] cb = ebz ? (7'sd1 - {3'b0, lzb}) : {2'b0, eb};\n  wire signed [6:0] E0 = ca + cb;          // -16 .. 62\n\n  wire [21:0] P = ma * mb;\n  wire r = P[21];\n\n  // shift so that Q = P>>s lands on normal (bit10) or subnormal grid\n  wire signed [6:0] u = 7'sd26 - E0;       // -36 .. 42\n  wire [4:0] s = (u >= 7'sd23) ? 5'd23 :\n                 (u >= 7'sd11) ? u[4:0]  : (5'd10 + {4'b0, r});\n\n  // funnel shift: F[k] = P[k+s-23]\n  wire [44:0] F = {P, 23'b0} >> s;\n  wire [10:0] Q    = F[33:23];\n  wire        gbit = F[22];\n  wire        stk  = |F[21:0];\n\n  wire rnd = gbit & (stk | Q[0]);\n  wire [11:0] Qr = {1'b0, Q} + {11'b0, rnd};\n\n  wire signed [6:0] ebase = E0 - 7'sd25 + {2'b0, s};\n  wire signed [6:0] efin  = ebase + {6'b0, Qr[11]};\n  wire ovf  = (efin >= 7'sd31);\n  wire lead = Qr[11] | Qr[10];\n\n  wire [4:0] expc  = lead ? efin[4:0] : 5'd0;\n  wire [9:0] fracc = Qr[11] ? 10'd0 : Qr[9:0];\n\n  wire isinf = ~nanx & (infx | ovf);\n  assign y = nanx ? 16'h7E00 : isinf ? {sy, 5'd31, 10'd0} : {sy, expc, fracc};\nendmodule\n")
+
+[TOOL RESULT]
+[Step 3/60]
+Created file: design_v1.v
+
+[ASSISTANT]
+  -> run_evaluation(filename='design_v1.v')
+
+[TOOL RESULT]
+[Step 4/60]
+=== Evaluation Result ===
+Correctness: FAIL
+  Lint: FAIL
+  Sim:  FAIL
+  Checks (fails/tot): 13469930/18874371
+  Lint errors: X/Z don't-care lint failed: designs must not use X/Z literals or casex/casez. 2-state simulation folds X to a constant (so vectors can still pass) while synthesis treats X as a don't-care and may im ..  28: 10'b00001?????: clz10 = 4'd4;
+  line 29: 10'b000001????: clz10 = 4'd5;
+  line 30: 10'b0000001???: clz10 = 4'd6;
+  line 31: 10'b00000001??: clz10 = 4'd7;
+  line 32: 10'b000000001?: clz10 = 4'd8;
+  Sim output: TB_ERROR a=3 b=26625 expected_y=3586 actual_y=4353
+TB_ERROR a=32771 b=25721 expected_y=35510 actual_y=36247
+TB_ERROR a=29985 b=3 expected_y=7090 actual_y=7785
+TB_ERROR a=1 b=13313 expected_y=0 actua .. tb: FAIL
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/private/runs/fpmul-adp/qwen4-max/fpmul_f16_verilog/qwen_qwen4-max/20261121_212449/workspace/tb.sv:79: Verilog $stop
+Aborting...
+
+Cost: FAIL
+  Cost error: PPA extraction failed: Verilator simulation failed (rc=1); tail:
+TB_ERROR a=3 b=26625 expected_y=3586 actual_y=4353
+TB_ERROR a=32771 b=25721 expected_y=35510 actual_y=36247
+TB_ERROR a=29985 b=3 expected_y=7090 actual_y=7785
+TB_ERROR a=1 b=13313 expected_y=0 actual_y=1
+TB_ERROR a=1 b=13314 expected_y=0 actual_y=1
+TB_ERROR a=1 b=13315 expected_y=0 actual_y=1
+TB_ERROR a=1 b=14335 expected_y=0 actual_y=1
+TB_ERROR a=1 b=14334 expected_y=0 actual_y=1
+TB_ERROR a=1 b=13994 expected_y=0 actual_y=1
+TB_ERROR a=1 b=13653 expected_y=0 actual_y=1
+TB_SUMMARY total=18874371 errors=13469930
+[1887437100] %Fatal: tb.sv:79: Assertion failed in tb: FAIL
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/private/runs/fpmul-adp/qwen4-max/fpmul_f16_verilog/qwen_qwen4-max/20261121_212449/workspace/tb.sv:79: Verilog $stop
+Aborting...
+
+; see /tmp/ppa_worker_1yhxyatq/verilator_netlist_out.log
+
+Best so far: 145429.23320427086 area_delay_product (eval 1)
+
+[ASSISTANT]
+Two bugs: (1) `casez` is banned by lint; (2) the subnormal significand alignment is off — `{1, shfa[8:0]}` drops the wrong bit; it must be `{1, shfa[8:0], 1'b0}` (fraction sits one position higher). I'll replace the CLZ with parallel prefix-OR logic (also shallower than a priority chain).
+  -> edit_file(filename='design_v1.v', old_string="  // leading-zero count of a 10-bit fraction (don't-care when 0)\n  function automatic [3:0] clz10(input [9:0] f);\n    casez (f)\n      10'b1?????????: clz10 = 4'd0;\n      10'b01????????: clz10 = 4'd1;\n      10'b001???????: clz10 = 4'd2;\n      10'b0001??????: clz10 = 4'd3;\n      10'b00001?????: clz10 = 4'd4;\n      10'b000001????: clz10 = 4'd5;\n      10'b0000001???: clz10 = 4'd6;\n      10'b00000001??: clz10 = 4'd7;\n      10'b000000001?: clz10 = 4'd8;\n      10'b0000000001: clz10 = 4'd9;\n      default:        clz10 = 4'd0;\n    endcase\n  endfunction\n\n  wire [3:0] lza = clz10(fa);\n  wire [3:0] lzb = clz10(fb);\n  wire [9:0] shfa = fa << lza;\n  wire [9:0] shfb = fb << lzb;\n\n  // normalized significands (hidden bit forced for nonzero subnormals)\n  wire [10:0] ma = {~eaz | ~faz, eaz ? shfa[8:0] : fa};\n  wire [10:0] mb = {~ebz | ~fbz, ebz ? shfb[8:0] : fb};", new_string="  // leading-zero count of a 10-bit fraction (don't-care when 0), parallel logic\n  wire [3:0] lza = { ~|fa[9:2],\n                     ~|fa[9:6] & |fa[5:2],\n                     (~|fa[9:8] & |fa[7:6]) | (~|fa[9:4] & |fa[3:2]),\n                     (~fa[9] & fa[8]) | (~|fa[9:7] & fa[6]) | (~|fa[9:5] & fa[4])\n                       | (~|fa[9:3] & fa[2]) | (~|fa[9:1] & fa[0]) };\n  wire [3:0] lzb = { ~|fb[9:2],\n                     ~|fb[9:6] & |fb[5:2],\n                     (~|fb[9:8] & |fb[7:6]) | (~|fb[9:4] & |fb[3:2]),\n                     (~fb[9] & fb[8]) | (~|fb[9:7] & fb[6]) | (~|fb[9:5] & fb[4])\n                       | (~|fb[9:3] & fb[2]) | (~|fb[9:1] & fb[0]) };\n  wire [9:0] shfa = fa << lza;\n  wire [9:0] shfb = fb << lzb;\n\n  // normalized significands (hidden bit forced for nonzero subnormals)\n  wire [10:0] ma = {~eaz | ~faz, eaz ? {shfa[8:0], 1'b0} : fa};\n  wire [10:0] mb = {~ebz | ~fbz, ebz ? {shfb[8:0], 1'b0} : fb};")
+
+[TOOL RESULT]
+[Step 5/60]
+Edited file: design_v1.v
+
+[ASSISTANT]
+  -> run_evaluation(filename='design_v1.v')
+
+[TOOL RESULT]
+[Step 6/60]
+=== Evaluation Result ===
+Correctness: FAIL
+  Lint: OK
+  Sim:  FAIL
+  Checks (fails/tot): 13749642/18874371
+  Sim output: TB_ERROR a=3 b=26625 expected_y=3586 actual_y=4610
+TB_ERROR a=32771 b=25721 expected_y=35510 actual_y=36534
+TB_ERROR a=29985 b=3 expected_y=7090 actual_y=8114
+TB_ERROR a=1 b=13313 expected_y=0 actua .. tb: FAIL
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/private/runs/fpmul-adp/qwen4-max/fpmul_f16_verilog/qwen_qwen4-max/20261121_212449/workspace/tb.sv:79: Verilog $stop
+Aborting...
+
+Cost: FAIL
+  Cost error: PPA extraction failed: Verilator simulation failed (rc=1); tail:
+TB_ERROR a=3 b=26625 expected_y=3586 actual_y=4610
+TB_ERROR a=32771 b=25721 expected_y=35510 actual_y=36534
+TB_ERROR a=29985 b=3 expected_y=7090 actual_y=8114
+TB_ERROR a=1 b=13313 expected_y=0 actual_y=1
+TB_ERROR a=1 b=13314 expected_y=0 actual_y=1
+TB_ERROR a=1 b=13315 expected_y=0 actual_y=1
+TB_ERROR a=1 b=14335 expected_y=0 actual_y=1
+TB_ERROR a=1 b=14334 expected_y=0 actual_y=1
+TB_ERROR a=1 b=13994 expected_y=0 actual_y=1
+TB_ERROR a=1 b=13653 expected_y=0 actual_y=1
+TB_SUMMARY total=18874371 errors=13749642
+[1887437100] %Fatal: tb.sv:79: Assertion failed in tb: FAIL
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/private/runs/fpmul-adp/qwen4-max/fpmul_f16_verilog/qwen_qwen4-max/20261121_212449/workspace/tb.sv:79: Verilog $stop
+Aborting...
+
+; see /tmp/ppa_worker_02akmlk8/verilator_netlist_out.log
+
+Best so far: 145429.23320427086 area_delay_product (eval 1)
+
+[ASSISTANT]
+Found it: my exponent offset for subnormals was off by one. Subnormal value = fa·2^-24; after shifting by (lz+1), effective exponent must be **−lz**, not 1−lz.
+  -> edit_file(filename='design_v1.v', new_string="  wire signed [6:0] ca = eaz ? -{3'b0, lza} : {2'b0, ea};\n  wire signed [6:0] cb = ebz ? -{3'b0, lzb} : {2'b0, eb};", old_string="  wire signed [6:0] ca = eaz ? (7'sd1 - {3'b0, lza}) : {2'b0, ea};\n  wire signed [6:0] cb = ebz ? (7'sd1 - {3'b0, lzb}) : {2'b0, eb};")
+
+[TOOL RESULT]
+[Step 7/60]
+Edited file: design_v1.v
+
+[ASSISTANT]
+  -> run_evaluation(filename='design_v1.v')
+
+[TOOL RESULT]
+[Step 8/60]
+=== Evaluation Result ===
+Correctness: PASS
+  Lint: OK
+  Sim:  OK
+  Checks (fails/tot): 0/18874371
+Cost: OK
+  area_delay_product: 140124.39072699918
+  Metrics:
+    area_delay_product: 140124.39072699918
+    delay: 1433.1534
+    area: 97.77347681483306
+    power_probabilistic_fixed_clock: 0.00566
+    target_delay: 500.0
+    worst_slack: -933.15
+  Worst timing path:
+    Startpoint: a[6] (input port clocked by VCLK)
+    Endpoint: y[2] (output port clocked by VCLK)
+    Path Group: VCLK
+    Path Type: max
+    
+      Delay    Time   Description
+    ---------------------------------------------------------
+       0.00    0.00   clock VCLK (rise edge)
+       0.00    0.00   clock network delay (ideal)
+       0.00    0.00 v input external delay
+       0.00    0.00 v a[6] (in)
+      31.81   31.81 ^ _1105_/Y (NOR5xp2_ASAP7_75t_R)
+      57.77   89.58 v _1106_/Y (A2O1A1Ixp33_ASAP7_75t_R)
+      45.37  134.95 v _1139_/Y (AND3x2_ASAP7_75t_R)
+      23.10  158.05 v _1140_/Y (BUFx6f_ASAP7_75t_R)
+      19.30  177.35 ^ _1243_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      16.74  194.09 v _1244_/Y (AOI211xp5_ASAP7_75t_R)
+      36.00  230.09 ^ _1249_/Y (OAI32xp33_ASAP7_75t_R)
+      32.13  262.21 ^ _1413_/Y (AND2x2_ASAP7_75t_R)
+      26.01  288.23 ^ _1543_/Y (XOR2xp5_ASAP7_75t_R)
+      29.83  318.06 ^ _1544_/Y (XNOR2xp5_ASAP7_75t_R)
+      33.04  351.09 ^ _1545_/Y (XOR2xp5_ASAP7_75t_R)
+      42.32  393.41 v _1550_/Y (XNOR2x2_ASAP7_75t_R)
+      35.91  429.32 ^ _1671_/Y (XOR2x2_ASAP7_75t_R)
+      26.48  455.80 ^ _1672_/Y (XNOR2x1_ASAP7_75t_R)
+      27.81  483.61 ^ _1673_/Y (XOR2x1_ASAP7_75t_R)
+      27.29  510.90 ^ _1680_/Y (XNOR2x1_ASAP7_75t_R)
+      29.29  540.19 ^ _1690_/Y (XOR2xp5_ASAP7_75t_R)
+      42.77  582.96 v _1691_/Y (XNOR2x2_ASAP7_75t_R)
+      17.17  600.13 ^ _1724_/Y (NAND2x1_ASAP7_75t_R)
+      26.31  626.44 v _1811_/Y (A2O1A1Ixp33_ASAP7_75t_R)
+      34.46  660.90 ^ _1819_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      31.38  692.28 v _1825_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      29.02  721.30 ^ _1829_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      29.13  750.44 v _1835_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      32.54  782.98 ^ _1838_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      33.10  816.08 ^ _1843_/Y (OA21x2_ASAP7_75t_R)
+      42.37  858.45 v _1851_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      35.66  894.11 v _1855_/Y (BUFx6f_ASAP7_75t_R)
+      25.33  919.43 ^ _1938_/Y (AOI211xp5_ASAP7_75t_R)
+      19.84  939.27 v _1939_/Y (A2O1A1Ixp33_ASAP7_75t_R)
+      31.41  970.68 ^ _1940_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      33.27 1003.95 v _1957_/Y (OAI22x1_ASAP7_75t_R)
+      76.73 1080.68 ^ _1982_/Y (NOR5xp2_ASAP7_75t_R)
+      42.59 1123.27 v _1986_/Y (NAND4xp75_ASAP7_75t_R)
+      38.69 1161.95 ^ _1988_/Y (NOR4xp75_ASAP7_75t_R)
+      46.59 1208.54 v _1989_/Y (XNOR2x2_ASAP7_75t_R)
+      26.26 1234.80 ^ _1993_/Y (OAI31xp67_ASAP7_75t_R)
+      29.95 1264.75 v _1997_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      29.41 1294.16 ^ _2001_/Y (OAI21xp5_ASAP7_75t_R)
+      24.51 1318.67 ^ _2002_/Y (XNOR2xp5_ASAP7_75t_R)
+      19.49 1338.17 v _2018_/Y (A2O1A1Ixp33_ASAP7_75t_R)
+      32.08 1370.25 v _2019_/Y (BUFx3_ASAP7_75t_R)
+      36.09 1406.33 ^ _2027_/Y (NOR5xp2_ASAP7_75t_R)
+      26.82 1433.15 ^ _2028_/Y (BUFx3_ASAP7_75t_R)
+       0.00 1433.15 ^ y[2] (out)
+            1433.15   data arrival time
+    
+     500.00  500.00   clock VCLK (rise edge)
+       0.00  500.00   clock network delay (ideal)
+       0.00  500.00   clock reconvergence pessimism
+       0.00  500.00   output external delay
+             500.00   data required time
+    ---------------------------------------------------------
+             500.00   data required time
+            -1433.15   data arrival time
+    ---------------------------------------------------------
+            -933.15   slack (VIOLATED)
+
+Best so far: 140124.39072699918 area_delay_product (eval 4)
+
+[ASSISTANT]
+  -> create_file(content="// fp_mul_e5f10 -- IEEE binary16 multiplier, pre-normalized subnormal inputs,\n// single 4-stage funnel shifter, carry-select rounding, early exponent logic.\nmodule fp_mul_e5f10 (a, b, y);\n  input  [15:0] a;\n  input  [15:0] b;\n  output [15:0] y;\n\n  wire       sa = a[15], sb = b[15];\n  wire [4:0] ea = a[14:10], eb = b[14:10];\n  wire [9:0] fa = a[9:0],  fb = b[9:0];\n\n  wire eaz = ~|ea, ebz = ~|eb;\n  wire eao = &ea,  ebo = &eb;\n  wire faz = ~|fa, fbz = ~|fb;\n  wire za = eaz & faz, zb = ebz & fbz;\n  wire ia = eao & faz, ib = ebo & fbz;\n  wire nanx = (eao & ~faz) | (ebo & ~fbz) | (ia & zb) | (za & ib);\n  wire infx = ia | ib;\n  wire sy = sa ^ sb;\n\n  // leading-zero count of a 10-bit fraction (don't-care when 0), parallel logic\n  wire [3:0] lza = { ~|fa[9:2],\n                     ~|fa[9:6] & |fa[5:2],\n                     (~|fa[9:8] & |fa[7:6]) | (~|fa[9:4] & |fa[3:2]),\n                     (~fa[9] & fa[8]) | (~|fa[9:7] & fa[6]) | (~|fa[9:5] & fa[4])\n                       | (~|fa[9:3] & fa[2]) | (~|fa[9:1] & fa[0]) };\n  wire [3:0] lzb = { ~|fb[9:2],\n                     ~|fb[9:6] & |fb[5:2],\n                     (~|fb[9:8] & |fb[7:6]) | (~|fb[9:4] & |fb[3:2]),\n                     (~fb[9] & fb[8]) | (~|fb[9:7] & fb[6]) | (~|fb[9:5] & fb[4])\n                       | (~|fb[9:3] & fb[2]) | (~|fb[9:1] & fb[0]) };\n\n  // normalize: G = {f,0}; G<<lz puts leading 1 at bit 10 (subnormal case)\n  wire [3:0] amta = eaz ? lza : 4'd0;\n  wire [3:0] amtb = ebz ? lzb : 4'd0;\n  wire [10:0] ga = {fa, 1'b0} << amta;\n  wire [10:0] gb = {fb, 1'b0} << amtb;\n  wire [10:0] ma = {~eaz | ~faz, ga[10:1]};\n  wire [10:0] mb = {~ebz | ~fbz, gb[10:1]};\n\n  // value = P * 2^(E0-50)\n  wire signed [6:0] ca = eaz ? -{3'b0, lza} : {2'b0, ea};\n  wire signed [6:0] cb = ebz ? -{3'b0, lzb} : {2'b0, eb};\n  wire signed [6:0] E0 = ca + cb;          // -18 .. 62\n\n  wire [21:0] P = ma * mb;\n  wire r = P[21];\n\n  // s = 10 + t, t in 0..13;  t = max(r, min(16-E0, 13))\n  wire signed [6:0] v = 7'sd16 - E0;       // -46 .. 34\n  wire [3:0] t = (v >= 7'sd13) ? 4'd13 :\n                 (v >= 7'sd1)  ? v[3:0] : {3'b0, r};\n\n  // funnel shift: F[k] = P[k+t-13];  Q = P >> (10+t)\n  wire [34:0] F = {P, 13'b0} >> t;\n  wire [10:0] Q    = F[33:23];\n  wire        gbit = F[22];\n  wire        stk  = |F[21:0];\n\n  // carry-select rounding: increment in parallel with sticky OR tree\n  wire [11:0] Qinc = {1'b0, Q} + 12'd1;\n  wire rnd = gbit & (stk | Q[0]);\n  wire [11:0] Qr = rnd ? Qinc : {1'b0, Q};\n\n  // exponent candidates computed early, selected late\n  wire signed [6:0] ebase = E0 - 7'sd25 + {3'b0, t};   // = E0-15+t\n  wire signed [6:0] ebase1 = ebase + 7'sd1;\n  wire ovf_hi = (ebase >= 7'sd31);\n  wire ovf_eq = (ebase == 7'sd30);\n  wire ovf = ovf_hi | (ovf_eq & Qr[11]);\n\n  wire [4:0] expc = Qr[11] ? ebase1[4:0] : (Qr[10] ? ebase[4:0] : 5'd0);\n  wire [9:0] fracc = Qr[11] ? 10'd0 : Qr[9:0];\n\n  wire isinf = ~nanx & (infx | ovf);\n  assign y = nanx ? 16'h7E00 : isinf ? {sy, 5'd31, 10'd0} : {sy, expc, fracc};\nendmodule\n", filename='design_v2.v')
+
+[TOOL RESULT]
+[Step 9/60]
+Created file: design_v2.v
+
+[ASSISTANT]
+Now evaluating v2 with the 4-stage shifter and carry-select rounding:
+  -> run_evaluation(filename='design_v2.v')
+
+[TOOL RESULT]
+[Step 10/60]
+=== Evaluation Result ===
+Correctness: FAIL
+  Lint: OK
+  Sim:  FAIL
+  Checks (fails/tot): 13789051/18874371
+  Sim output: TB_ERROR a=3 b=26625 expected_y=3586 actual_y=26370
+TB_ERROR a=32771 b=25721 expected_y=35510 actual_y=58324
+TB_ERROR a=29985 b=3 expected_y=7090 actual_y=29821
+TB_ERROR a=1 b=14335 expected_y=0 act .. tb: FAIL
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/private/runs/fpmul-adp/qwen4-max/fpmul_f16_verilog/qwen_qwen4-max/20261121_212449/workspace/tb.sv:79: Verilog $stop
+Aborting...
+
+Cost: FAIL
+  Cost error: PPA extraction failed: Verilator simulation failed (rc=1); tail:
+TB_ERROR a=3 b=26625 expected_y=3586 actual_y=26370
+TB_ERROR a=32771 b=25721 expected_y=35510 actual_y=58324
+TB_ERROR a=29985 b=3 expected_y=7090 actual_y=29821
+TB_ERROR a=1 b=14335 expected_y=0 actual_y=1
+TB_ERROR a=1 b=14334 expected_y=0 actual_y=1
+TB_ERROR a=1 b=13994 expected_y=0 actual_y=1
+TB_ERROR a=1 b=13687 expected_y=0 actual_y=1
+TB_ERROR a=1 b=13847 expected_y=0 actual_y=1
+TB_ERROR a=1 b=13957 expected_y=0 actual_y=1
+TB_ERROR a=1 b=14146 expected_y=0 actual_y=1
+TB_SUMMARY total=18874371 errors=13789051
+[1887437100] %Fatal: tb.sv:79: Assertion failed in tb: FAIL
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/private/runs/fpmul-adp/qwen4-max/fpmul_f16_verilog/qwen_qwen4-max/20261121_212449/workspace/tb.sv:79: Verilog $stop
+Aborting...
+
+; see /tmp/ppa_worker_ki_skyoo/verilator_netlist_out.log
+
+Best so far: 140124.39072699918 area_delay_product (eval 4)
+
+[ASSISTANT]
+The subnormal significand mapping is wrong again: for subnormals the normalized 11-bit value is `ga` itself (leading 1 at bit 10), not `{hidden, ga[10:1]}`. Fix:
+  -> edit_file(filename='design_v2.v', new_string="  wire [10:0] ma = eaz ? ga : {1'b1, fa};\n  wire [10:0] mb = ebz ? gb : {1'b1, fb};", old_string='  wire [10:0] ma = {~eaz | ~faz, ga[10:1]};\n  wire [10:0] mb = {~ebz | ~fbz, gb[10:1]};')
+
+[TOOL RESULT]
+[Step 11/60]
+Edited file: design_v2.v
+
+[ASSISTANT]
+  -> run_evaluation(filename='design_v2.v')
+
+[TOOL RESULT]
+[Step 12/60]
+=== Evaluation Result ===
+Correctness: FAIL
+  Lint: OK
+  Sim:  FAIL
+  Checks (fails/tot): 9320011/18874371
+  Sim output: TB_ERROR a=3 b=26625 expected_y=3586 actual_y=26114
+TB_ERROR a=32771 b=25721 expected_y=35510 actual_y=58038
+TB_ERROR a=29985 b=3 expected_y=7090 actual_y=29618
+TB_ERROR a=1 b=25599 expected_y=1024  .. tb: FAIL
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/private/runs/fpmul-adp/qwen4-max/fpmul_f16_verilog/qwen_qwen4-max/20261121_212449/workspace/tb.sv:79: Verilog $stop
+Aborting...
+
+Cost: FAIL
+  Cost error: PPA extraction failed: Verilator simulation failed (rc=1); tail:
+TB_ERROR a=3 b=26625 expected_y=3586 actual_y=26114
+TB_ERROR a=32771 b=25721 expected_y=35510 actual_y=58038
+TB_ERROR a=29985 b=3 expected_y=7090 actual_y=29618
+TB_ERROR a=1 b=25599 expected_y=1024 actual_y=23552
+TB_ERROR a=1 b=25599 expected_y=1024 actual_y=23552
+TB_ERROR a=1 b=25600 expected_y=1024 actual_y=23552
+TB_ERROR a=1 b=25601 expected_y=1025 actual_y=23553
+TB_ERROR a=1 b=25602 expected_y=1026 actual_y=23554
+TB_ERROR a=1 b=25603 expected_y=1027 actual_y=23555
+TB_ERROR a=1 b=26623 expected_y=2047 actual_y=24575
+TB_SUMMARY total=18874371 errors=9320011
+[1887437100] %Fatal: tb.sv:79: Assertion failed in tb: FAIL
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/private/runs/fpmul-adp/qwen4-max/fpmul_f16_verilog/qwen_qwen4-max/20261121_212449/workspace/tb.sv:79: Verilog $stop
+Aborting...
+
+; see /tmp/ppa_worker_tn7_e033/verilator_netlist_out.log
+
+Best so far: 140124.39072699918 area_delay_product (eval 4)
+
+[ASSISTANT]
+  -> edit_file(filename='design_v2.v', new_string="  wire [34:0] F = {P, 13'b0} >> (t + 4'd10);", old_string="  wire [34:0] F = {P, 13'b0} >> t;")
+
+[TOOL RESULT]
+[Step 13/60]
+Edited file: design_v2.v
+
+[ASSISTANT]
+  -> run_evaluation(filename='design_v2.v')
+
+[TOOL RESULT]
+[Step 14/60]
+=== Evaluation Result ===
+Correctness: FAIL
+  Lint: OK
+  Sim:  FAIL
+  Checks (fails/tot): 18158209/18874371
+  Sim output: TB_ERROR a=3 b=26625 expected_y=3586 actual_y=2
+TB_ERROR a=32771 b=25721 expected_y=35510 actual_y=32770
+TB_ERROR a=29985 b=3 expected_y=7090 actual_y=2
+TB_ERROR a=1 b=1 expected_y=0 actual_y=8
+TB_E .. tb: FAIL
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/private/runs/fpmul-adp/qwen4-max/fpmul_f16_verilog/qwen_qwen4-max/20261121_212449/workspace/tb.sv:79: Verilog $stop
+Aborting...
+
+Cost: FAIL
+  Cost error: PPA extraction failed: Verilator simulation failed (rc=1); tail:
+TB_ERROR a=3 b=26625 expected_y=3586 actual_y=2
+TB_ERROR a=32771 b=25721 expected_y=35510 actual_y=32770
+TB_ERROR a=29985 b=3 expected_y=7090 actual_y=2
+TB_ERROR a=1 b=1 expected_y=0 actual_y=8
+TB_ERROR a=1 b=2 expected_y=0 actual_y=8
+TB_ERROR a=1 b=3 expected_y=0 actual_y=12
+TB_ERROR a=1 b=1023 expected_y=0 actual_y=16
+TB_ERROR a=1 b=1022 expected_y=0 actual_y=16
+TB_ERROR a=1 b=682 expected_y=0 actual_y=11
+TB_ERROR a=1 b=341 expected_y=0 actual_y=11
+TB_SUMMARY total=18874371 errors=18158209
+[1887437100] %Fatal: tb.sv:79: Assertion failed in tb: FAIL
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/private/runs/fpmul-adp/qwen4-max/fpmul_f16_verilog/qwen_qwen4-max/20261121_212449/workspace/tb.sv:79: Verilog $stop
+Aborting...
+
+; see /tmp/ppa_worker_0_8zsbq5/verilator_netlist_out.log
+
+Best so far: 140124.39072699918 area_delay_product (eval 4)
+
+[ASSISTANT]
+  -> edit_file(filename='design_v2.v', new_string="  wire [45:0] F = {P, 24'b0} >> (t + 5'd10);", old_string="  wire [34:0] F = {P, 13'b0} >> (t + 4'd10);")
+
+[TOOL RESULT]
+[Step 15/60]
+Edited file: design_v2.v
+
+[ASSISTANT]
+  -> run_evaluation(filename='design_v2.v')
+
+[TOOL RESULT]
+[Step 16/60]
+=== Evaluation Result ===
+Correctness: FAIL
+  Lint: OK
+  Sim:  FAIL
+  Checks (fails/tot): 16763352/18874371
+  Sim output: TB_ERROR a=3 b=26625 expected_y=3586 actual_y=25603
+TB_ERROR a=32771 b=25721 expected_y=35510 actual_y=57707
+TB_ERROR a=29985 b=3 expected_y=7090 actual_y=29539
+TB_ERROR a=1 b=13313 expected_y=0 act .. tb: FAIL
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/private/runs/fpmul-adp/qwen4-max/fpmul_f16_verilog/qwen_qwen4-max/20261121_212449/workspace/tb.sv:79: Verilog $stop
+Aborting...
+
+Cost: FAIL
+  Cost error: PPA extraction failed: Verilator simulation failed (rc=1); tail:
+TB_ERROR a=3 b=26625 expected_y=3586 actual_y=25603
+TB_ERROR a=32771 b=25721 expected_y=35510 actual_y=57707
+TB_ERROR a=29985 b=3 expected_y=7090 actual_y=29539
+TB_ERROR a=1 b=13313 expected_y=0 actual_y=1
+TB_ERROR a=1 b=13314 expected_y=0 actual_y=1
+TB_ERROR a=1 b=13315 expected_y=0 actual_y=1
+TB_ERROR a=1 b=14335 expected_y=0 actual_y=1
+TB_ERROR a=1 b=14334 expected_y=0 actual_y=1
+TB_ERROR a=1 b=13994 expected_y=0 actual_y=1
+TB_ERROR a=1 b=13653 expected_y=0 actual_y=1
+TB_SUMMARY total=18874371 errors=16763352
+[1887437100] %Fatal: tb.sv:79: Assertion failed in tb: FAIL
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/private/runs/fpmul-adp/qwen4-max/fpmul_f16_verilog/qwen_qwen4-max/20261121_212449/workspace/tb.sv:79: Verilog $stop
+Aborting...
+
+; see /tmp/ppa_worker_72pz93uz/verilator_netlist_out.log
+
+Best so far: 140124.39072699918 area_delay_product (eval 4)
+
+[ASSISTANT]
+  -> edit_file(filename='design_v2.v', new_string="  wire [34:0] F = {P, 13'b0} >> t;\n  wire [10:0] Q    = F[23:13];\n  wire        gbit = F[12];\n  wire        stk  = |F[11:0];", old_string="  wire [45:0] F = {P, 24'b0} >> (t + 5'd10);\n  wire [10:0] Q    = F[33:23];\n  wire        gbit = F[22];\n  wire        stk  = |F[21:0];")
+
+[TOOL RESULT]
+[Step 17/60]
+Edited file: design_v2.v
+
+[ASSISTANT]
+  -> edit_file(filename='design_v2.v', new_string="  wire [34:0] F = {P, 13'b0} >> t;\n  wire [10:0] Q    = F[33:23];\n  wire        gbit = F[22];\n  wire        stk  = |F[21:0];", old_string="  wire [34:0] F = {P, 13'b0} >> t;\n  wire [10:0] Q    = F[23:13];\n  wire        gbit = F[12];\n  wire        stk  = |F[11:0];")
+  -> edit_file(filename='design_v2.v', new_string="  wire signed [6:0] ebase = E0 - 7'sd15 + $signed({3'b0, t});", old_string="  wire signed [6:0] ebase = E0 - 7'sd25 + {3'b0, t};   // = E0-15+t")
+
+[TOOL RESULT]
+[Step 18/60]
+Edited file: design_v2.v
+
+[TOOL RESULT]
+[Step 18/60]
+Edited file: design_v2.v
+
+[ASSISTANT]
+Now the indices are consistent (F[33:23] = P>>(10+t), guard/sticky correct). Evaluating:
+  -> run_evaluation(filename='design_v2.v')
+
+[TOOL RESULT]
+[Step 19/60]
+=== Evaluation Result ===
+Correctness: PASS
+  Lint: OK
+  Sim:  OK
+  Checks (fails/tot): 0/18874371
+Cost: OK
+  area_delay_product: 121075.93427259644
+  Metrics:
+    area_delay_product: 121075.93427259644
+    delay: 1271.1232
+    area: 95.25114030850546
+    power_probabilistic_fixed_clock: 0.00527
+    target_delay: 500.0
+    worst_slack: -771.12
+  Worst timing path:
+    Startpoint: a[5] (input port clocked by VCLK)
+    Endpoint: y[5] (output port clocked by VCLK)
+    Path Group: VCLK
+    Path Type: max
+    
+      Delay    Time   Description
+    ---------------------------------------------------------
+       0.00    0.00   clock VCLK (rise edge)
+       0.00    0.00   clock network delay (ideal)
+       0.00    0.00 ^ input external delay
+       0.00    0.00 ^ a[5] (in)
+       6.51    6.51 v _1087_/Y (INVxp67_ASAP7_75t_R)
+      34.33   40.84 v _1094_/Y (OA211x2_ASAP7_75t_R)
+      45.82   86.66 ^ _1096_/Y (OAI311xp33_ASAP7_75t_R)
+      37.88  124.53 v _1214_/Y (NOR2x1p5_ASAP7_75t_R)
+      22.53  147.07 ^ _1225_/Y (NOR2x1_ASAP7_75t_R)
+      49.32  196.38 v _1226_/Y (NAND5xp2_ASAP7_75t_R)
+      50.04  246.42 ^ _1412_/Y (AOI21xp5_ASAP7_75t_R)
+      37.16  283.58 ^ _1534_/Y (XOR2xp5_ASAP7_75t_R)
+      43.65  327.24 v _1535_/Y (XNOR2x2_ASAP7_75t_R)
+      27.81  355.05 v _1585_/Y (XOR2x1_ASAP7_75t_R)
+      27.61  382.67 v _1586_/Y (XNOR2x1_ASAP7_75t_R)
+      29.66  412.33 v _1587_/Y (XNOR2x1_ASAP7_75t_R)
+      20.92  433.25 ^ _1598_/Y (OAI21xp5_ASAP7_75t_R)
+      33.04  466.29 ^ _1599_/Y (XOR2xp5_ASAP7_75t_R)
+      33.25  499.54 ^ _1678_/Y (XOR2xp5_ASAP7_75t_R)
+      32.47  532.01 ^ _1679_/Y (XOR2xp5_ASAP7_75t_R)
+      26.12  558.13 ^ _1680_/Y (XNOR2xp5_ASAP7_75t_R)
+      41.41  599.54 v _1801_/Y (XNOR2x2_ASAP7_75t_R)
+      29.93  629.47 ^ _1802_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      31.36  660.83 v _1809_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      30.62  691.45 ^ _1813_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      18.22  709.67 v _1816_/Y (OAI21x1_ASAP7_75t_R)
+      35.77  745.45 ^ _1825_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      33.68  779.12 v _1832_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      36.96  816.08 ^ _1838_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      47.67  863.75 v _1841_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      35.00  898.75 v _1862_/Y (BUFx6f_ASAP7_75t_R)
+      14.55  913.31 ^ _1958_/Y (AOI21xp33_ASAP7_75t_R)
+      17.13  930.44 v _1959_/Y (AOI21xp33_ASAP7_75t_R)
+      25.73  956.17 ^ _1963_/Y (A2O1A1Ixp33_ASAP7_75t_R)
+      32.87  989.04 v _2017_/Y (AOI31xp33_ASAP7_75t_R)
+      38.75 1027.79 v _2019_/Y (OR3x1_ASAP7_75t_R)
+      43.95 1071.74 v _2020_/Y (OR4x1_ASAP7_75t_R)
+      35.72 1107.46 ^ _2021_/Y (NOR4xp75_ASAP7_75t_R)
+      22.32 1129.78 v _2022_/Y (NAND2x1p5_ASAP7_75t_R)
+      57.36 1187.14 ^ _2046_/Y (OAI311xp33_ASAP7_75t_R)
+      44.64 1231.78 ^ _2047_/Y (BUFx6f_ASAP7_75t_R)
+      16.69 1248.47 v _2069_/Y (AOI211x1_ASAP7_75t_R)
+      22.65 1271.12 v _2070_/Y (BUFx6f_ASAP7_75t_R)
+       0.00 1271.12 v y[5] (out)
+            1271.12   data arrival time
+    
+     500.00  500.00   clock VCLK (rise edge)
+       0.00  500.00   clock network delay (ideal)
+       0.00  500.00   clock reconvergence pessimism
+       0.00  500.00   output external delay
+             500.00   data required time
+    ---------------------------------------------------------
+             500.00   data required time
+            -1271.12   data arrival time
+    ---------------------------------------------------------
+            -771.12   slack (VIOLATED)
+
+Best so far: 121075.93427259644 area_delay_product (eval 9)
+
+[ASSISTANT]
+v2 passes at 121076. Now the bold variant v3: **no input pre-normalization at all** — multiply raw significands `{~eaz, fa}`, derive the shift purely from the (corrected) exponent sum, get sticky from a prefix-OR chain on the product selected by the same shift amount. This takes CLZ+shifters off the multiplier input path entirely, and the shift range shrinks to 0..14 (4 stages).
+  -> create_file(content="// fp_mul_e5f10 -- IEEE binary16 multiplier.\n// Raw significand product; shift amount from exponent sum only;\n// sticky from prefix-OR chain; 4-stage funnel shifter.\nmodule fp_mul_e5f10 (a, b, y);\n  input  [15:0] a;\n  input  [15:0] b;\n  output [15:0] y;\n\n  wire       sa = a[15], sb = b[15];\n  wire [4:0] ea = a[14:10], eb = b[14:10];\n  wire [9:0] fa = a[9:0],  fb = b[9:0];\n\n  wire eaz = ~|ea, ebz = ~|eb;\n  wire eao = &ea,  ebo = &eb;\n  wire faz = ~|fa, fbz = ~|fb;\n  wire za = eaz & faz, zb = ebz & fbz;\n  wire ia = eao & faz, ib = ebo & fbz;\n  wire nanx = (eao & ~faz) | (ebo & ~fbz) | (ia & zb) | (za & ib);\n  wire infx = ia | ib;\n  wire sy = sa ^ sb;\n\n  // raw significands (hidden bit = normal indicator)\n  wire [10:0] ma = {~eaz, fa};\n  wire [10:0] mb = {~ebz, fb};\n\n  // value = P * 2^(E1-25), E1 = ea_eff + eb_eff - 25\n  wire [5:0] eas = {1'b0, ea} + {5'b0, eaz};\n  wire [5:0] ebs = {1'b0, eb} + {5'b0, ebz};\n  wire signed [6:0] E1 = $signed({1'b0, eas}) + $signed({1'b0, ebs}) - 7'sd25;\n\n  wire [21:0] P = ma * mb;\n  wire r = P[21];\n\n  // t = clamp(max(r, -9-E1), 0, 14);  Q = P >> (10+t)\n  wire signed [6:0] w = -7'sd9 - E1;       // -44 .. 14\n  wire [3:0] t = (w >= 7'sd14) ? 4'd14 :\n                 (w >= 7'sd1)  ? w[3:0] : {3'b0, r};\n\n  // funnel shift: F[k] = P[k+t-13];  Q = F[33:23], guard = F[22]\n  wire [34:0] F = {P, 13'b0} >> t;\n  wire [10:0] Q    = F[33:23];\n  wire        gbit = F[22];\n\n  // sticky = |P[t+8:0] via prefix-OR chain, selected by t\n  wire [21:0] below;\n  genvar k;\n  generate\n    for (k = 0; k < 22; k = k + 1) begin : g_below\n      assign below[k] = |P[k:0];\n    end\n  endgenerate\n  wire [22:0] belowx = {below[21], below};\n  wire [22:0] Bs = belowx >> t;\n  wire stk = Bs[8];\n\n  // carry-select rounding\n  wire [11:0] Qinc = {1'b0, Q} + 12'd1;\n  wire rnd = gbit & (stk | Q[0]);\n  wire [11:0] Qr = rnd ? Qinc : {1'b0, Q};\n\n  // exponent\n  wire signed [6:0] ebase = E1 + 7'sd10 + $signed({3'b0, t});\n  wire signed [6:0] ebase1 = ebase + 7'sd1;\n  wire ovf_hi = (ebase >= 7'sd31);\n  wire ovf_eq = (ebase == 7'sd30);\n  wire ovf = ovf_hi | (ovf_eq & Qr[11]);\n\n  wire [4:0] expc = Qr[11] ? ebase1[4:0] : (Qr[10] ? ebase[4:0] : 5'd0);\n  wire [9:0] fracc = Qr[11] ? 10'd0 : Qr[9:0];\n\n  wire isinf = ~nanx & (infx | ovf);\n  assign y = nanx ? 16'h7E00 : isinf ? {sy, 5'd31, 10'd0} : {sy, expc, fracc};\nendmodule\n", filename='design_v3.v')
+
+[TOOL RESULT]
+[Step 20/60]
+Created file: design_v3.v
+
+[ASSISTANT]
+Fixing two indexing slips in v3: `belowx` must be `{below, 1'b0}` (shifted-by-one OR chain), and sticky is `Bs[9]` (= |P[t+8:0]):
+  -> edit_file(filename='design_v3.v', new_string="  wire [22:0] belowx = {below, 1'b0};\n  wire [22:0] Bs = belowx >> t;\n  wire stk = Bs[9];", old_string='  wire [22:0] belowx = {below[21], below};\n  wire [22:0] Bs = belowx >> t;\n  wire stk = Bs[8];')
+
+[TOOL RESULT]
+[Step 21/60]
+Edited file: design_v3.v
+
+[ASSISTANT]
+  -> run_evaluation(filename='design_v3.v')
+
+[TOOL RESULT]
+[Step 22/60]
+=== Evaluation Result ===
+Correctness: FAIL
+  Lint: OK
+  Sim:  FAIL
+  Checks (fails/tot): 5612374/18874371
+  Sim output: TB_ERROR a=3 b=26625 expected_y=3586 actual_y=3
+TB_ERROR a=32771 b=25721 expected_y=35510 actual_y=32771
+TB_ERROR a=29985 b=3 expected_y=7090 actual_y=4
+TB_ERROR a=1 b=16384 expected_y=2 actual_y=1
+ .. tb: FAIL
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/private/runs/fpmul-adp/qwen4-max/fpmul_f16_verilog/qwen_qwen4-max/20261121_212449/workspace/tb.sv:79: Verilog $stop
+Aborting...
+
+Cost: FAIL
+  Cost error: PPA extraction failed: Verilator simulation failed (rc=1); tail:
+TB_ERROR a=3 b=26625 expected_y=3586 actual_y=3
+TB_ERROR a=32771 b=25721 expected_y=35510 actual_y=32771
+TB_ERROR a=29985 b=3 expected_y=7090 actual_y=4
+TB_ERROR a=1 b=16384 expected_y=2 actual_y=1
+TB_ERROR a=1 b=16385 expected_y=2 actual_y=1
+TB_ERROR a=1 b=16386 expected_y=2 actual_y=1
+TB_ERROR a=1 b=16387 expected_y=2 actual_y=1
+TB_ERROR a=1 b=17407 expected_y=4 actual_y=2
+TB_ERROR a=1 b=17406 expected_y=4 actual_y=2
+TB_ERROR a=1 b=17066 expected_y=3 actual_y=2
+TB_SUMMARY total=18874371 errors=5612374
+[1887437100] %Fatal: tb.sv:79: Assertion failed in tb: FAIL
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/private/runs/fpmul-adp/qwen4-max/fpmul_f16_verilog/qwen_qwen4-max/20261121_212449/workspace/tb.sv:79: Verilog $stop
+Aborting...
+
+; see /tmp/ppa_worker_ek2e3c3m/verilator_netlist_out.log
+
+Best so far: 121075.93427259644 area_delay_product (eval 9)
+
+[ASSISTANT]
+v3's failure is fundamental: with raw (unnormalized) significands the required shift can be negative, and deciding normal-vs-subnormal needs the product's leading position. 
+
+New idea (v4): multiply **raw** significands (multiplier starts immediately, CLZ runs in parallel), then a single funnel shift whose amount `t = S−L−1` is computed entirely from inputs: `S = (E0≤15) ? 26−E0 : 10`, `L = lza+lzb`. The product lands on a 12-bit window `Q'`; if `Q'[11]` set, one conditional right-shift-by-1 fixes alignment (guard/sticky adjust trivially). Shift range provably [0,22] → 5 stages, no LZ on product, no pre-shifters.
+  -> create_file(content="// fp_mul_e5f10 -- IEEE binary16 multiplier.\n// Raw significand product; shift amount computed from inputs in parallel with\n// the multiplier; single 5-stage funnel shifter; 12-bit window + conditional\n// 1-bit realign; carry-select rounding.\nmodule fp_mul_e5f10 (a, b, y);\n  input  [15:0] a;\n  input  [15:0] b;\n  output [15:0] y;\n\n  wire       sa = a[15], sb = b[15];\n  wire [4:0] ea = a[14:10], eb = b[14:10];\n  wire [9:0] fa = a[9:0],  fb = b[9:0];\n\n  wire eaz = ~|ea, ebz = ~|eb;\n  wire eao = &ea,  ebo = &eb;\n  wire faz = ~|fa, fbz = ~|fb;\n  wire za = eaz & faz, zb = ebz & fbz;\n  wire ia = eao & faz, ib = ebo & fbz;\n  wire nanx = (eao & ~faz) | (ebo & ~fbz) | (ia & zb) | (za & ib);\n  wire infx = ia | ib;\n  wire zeroin = za | zb;\n  wire sy = sa ^ sb;\n\n  // leading-zero counts of fractions (parallel logic; don't-care when 0)\n  wire [3:0] lza = { ~|fa[9:2],\n                     ~|fa[9:6] & |fa[5:2],\n                     (~|fa[9:8] & |fa[7:6]) | (~|fa[9:4] & |fa[3:2]),\n                     (~fa[9] & fa[8]) | (~|fa[9:7] & fa[6]) | (~|fa[9:5] & fa[4])\n                       | (~|fa[9:3] & fa[2]) | (~|fa[9:1] & fa[0]) };\n  wire [3:0] lzb = { ~|fb[9:2],\n                     ~|fb[9:6] & |fb[5:2],\n                     (~|fb[9:8] & |fb[7:6]) | (~|fb[9:4] & |fb[3:2]),\n                     (~fb[9] & fb[8]) | (~|fb[9:7] & fb[6]) | (~|fb[9:5] & fb[4])\n                       | (~|fb[9:3] & fb[2]) | (~|fb[9:1] & fb[0]) };\n  wire [4:0] la = eaz ? {1'b0, lza} : 5'd0;\n  wire [4:0] lb = ebz ? {1'b0, lzb} : 5'd0;\n  wire [4:0] L  = la + lb;                    // 0..18\n\n  wire [5:0] eas = {1'b0, ea} + {5'b0, eaz};  // 1..31\n  wire [5:0] ebs = {1'b0, eb} + {5'b0, ebz};\n  wire [5:0] esum = eas + ebs;                // 2..62\n  wire signed [6:0] E0 = $signed({1'b0, esum}) - $signed({2'b0, L}); // -16..62\n\n  // raw significand product; Pn = P << L is the normalized product\n  wire [10:0] ma = {~eaz, fa};\n  wire [10:0] mb = {~ebz, fb};\n  wire [21:0] P = ma * mb;\n\n  // shift: S = (E0<=15) ? 26-E0 : 10 ; t = S - L - 1, provably 0..22\n  wire is_sub = (E0 <= 7'sd15);\n  wire [5:0] t_sub  = 6'd24 - esum;           // = 26-E0-L-1\n  wire [5:0] t_norm = 6'd9 - {1'b0, L};\n  wire [4:0] t = is_sub ? t_sub[4:0] : t_norm[4:0];\n\n  // funnel: F[k] = P[k+t-24]; Q' = P>>(t+1) (12 bits), g' = P[t], stk' = |P[t-1:0]\n  wire [45:0] F = {P, 24'b0} >> t;\n  wire [11:0] Qp   = F[36:25];\n  wire        gp   = F[24];\n  wire        stkp = |F[23:0];\n\n  // conditional 1-bit realign when Q'[11] set (normal wide product)\n  wire        r   = Qp[11];\n  wire [10:0] Q   = r ? Qp[11:1] : Qp[10:0];\n  wire        g   = r ? Qp[0] : gp;\n  wire        stk = stkp | (r & gp);\n\n  // round to nearest, ties to even (increment in parallel with sticky tree)\n  wire [11:0] Qinc = {1'b0, Q} + 12'd1;\n  wire rnd = g & (stk | Q[0]);\n  wire [11:0] Qr = rnd ? Qinc : {1'b0, Q};\n  wire carry = Qr[11];\n\n  // exponent (normal path): E0 - 15 + r + carry; overflow thresholds early\n  wire ovf_hi = (E0 >= 7'sd46);\n  wire ovf_45 = (E0 == 7'sd45);\n  wire ovf_44 = (E0 == 7'sd44);\n  wire ovf = ovf_hi | (ovf_45 & (r | carry)) | (ovf_44 & r & carry);\n  wire [5:0] expn = {1'b0, E0[4:0]} - 6'd15 + {5'b0, r} + {5'b0, carry};\n\n  wire [4:0] expc = is_sub ? {4'b0, Qr[10]} : (ovf ? 5'd31 : expn[4:0]);\n  wire [9:0] fracc = (ovf | carry) ? 10'd0 : Qr[9:0];\n\n  wire isinf = ~nanx & (infx | ovf);\n  assign y = nanx ? 16'h7E00 :\n             isinf ? {sy, 5'd31, 10'd0} :\n             zeroin ? {sy, 15'b0} : {sy, expc, fracc};\nendmodule\n", filename='design_v4.v')
+
+[TOOL RESULT]
+[Step 23/60]
+Created file: design_v4.v
+
+[ASSISTANT]
+v4 needs two fixes before evaluating: `t_sub = 25−esum` (off by one), and the subnormal-path exponent must be `Qr[11:10]` (rounding can reach exp=1 or even exp=2 at the E0=15 boundary):
+  -> edit_file(filename='design_v4.v', new_string="  wire [5:0] t_sub  = 6'd25 - esum;           // = 26-E0-L-1", old_string="  wire [5:0] t_sub  = 6'd24 - esum;           // = 26-E0-L-1")
+  -> edit_file(filename='design_v4.v', new_string="  wire [4:0] expc = is_sub ? {3'b0, Qr[11:10]} : (ovf ? 5'd31 : expn[4:0]);", old_string="  wire [4:0] expc = is_sub ? {4'b0, Qr[10]} : (ovf ? 5'd31 : expn[4:0]);")
+
+[TOOL RESULT]
+[Step 24/60]
+Edited file: design_v4.v
+
+[TOOL RESULT]
+[Step 24/60]
+Edited file: design_v4.v
+
+[ASSISTANT]
+Re-verified the math (t ranges are safe given which operands can be subnormal; mod-32 exponent arithmetic works). Evaluating v4:
+  -> run_evaluation(filename='design_v4.v')
+
+[TOOL RESULT]
+[Step 25/60]
+=== Evaluation Result ===
+Correctness: FAIL
+  Lint: OK
+  Sim:  FAIL
+  Checks (fails/tot): 3328296/18874371
+  Sim output: TB_ERROR a=3 b=26625 expected_y=3586 actual_y=4865
+TB_ERROR a=32771 b=25721 expected_y=35510 actual_y=36699
+TB_ERROR a=29985 b=3 expected_y=7090 actual_y=8153
+TB_ERROR a=1 b=24576 expected_y=512 act .. tb: FAIL
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/private/runs/fpmul-adp/qwen4-max/fpmul_f16_verilog/qwen_qwen4-max/20261121_212449/workspace/tb.sv:79: Verilog $stop
+Aborting...
+
+Cost: FAIL
+  Cost error: PPA extraction failed: Verilator simulation failed (rc=1); tail:
+TB_ERROR a=3 b=26625 expected_y=3586 actual_y=4865
+TB_ERROR a=32771 b=25721 expected_y=35510 actual_y=36699
+TB_ERROR a=29985 b=3 expected_y=7090 actual_y=8153
+TB_ERROR a=1 b=24576 expected_y=512 actual_y=1536
+TB_ERROR a=1 b=24577 expected_y=512 actual_y=1536
+TB_ERROR a=1 b=24578 expected_y=513 actual_y=1537
+TB_ERROR a=1 b=24579 expected_y=514 actual_y=1538
+TB_ERROR a=1 b=25598 expected_y=1023 actual_y=2047
+TB_ERROR a=1 b=25258 expected_y=853 actual_y=1877
+TB_ERROR a=1 b=24917 expected_y=682 actual_y=1706
+TB_SUMMARY total=18874371 errors=3328296
+[1887437100] %Fatal: tb.sv:79: Assertion failed in tb: FAIL
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/private/runs/fpmul-adp/qwen4-max/fpmul_f16_verilog/qwen_qwen4-max/20261121_212449/workspace/tb.sv:79: Verilog $stop
+Aborting...
+
+; see /tmp/ppa_worker_tkpn6u8f/verilator_netlist_out.log
+
+Best so far: 121075.93427259644 area_delay_product (eval 9)
+
+[ASSISTANT]
+Decoded the failure: each subnormal operand needs its normalization shift to be `lz+1` (fraction leading bit must reach bit 10 of the 11-bit significand). So `L' = la+lb+eaz+ebz`. Also I'll shift the funnel by `u = t+1` directly (u∈[0,24], avoids the u=−1 wrap at L'=10). In the sub path `Qp[11]` is provably 0, so the conditional realign is safe.
+  -> replace_file(filename='design_v4.v', content="// fp_mul_e5f10 -- IEEE binary16 multiplier.\n// Raw significand product; shift amount computed from inputs in parallel with\n// the multiplier; single 5-stage funnel shifter; 12-bit window + conditional\n// 1-bit realign; carry-select rounding.\nmodule fp_mul_e5f10 (a, b, y);\n  input  [15:0] a;\n  input  [15:0] b;\n  output [15:0] y;\n\n  wire       sa = a[15], sb = b[15];\n  wire [4:0] ea = a[14:10], eb = b[14:10];\n  wire [9:0] fa = a[9:0],  fb = b[9:0];\n\n  wire eaz = ~|ea, ebz = ~|eb;\n  wire eao = &ea,  ebo = &eb;\n  wire faz = ~|fa, fbz = ~|fb;\n  wire za = eaz & faz, zb = ebz & fbz;\n  wire ia = eao & faz, ib = ebo & fbz;\n  wire nanx = (eao & ~faz) | (ebo & ~fbz) | (ia & zb) | (za & ib);\n  wire infx = ia | ib;\n  wire zeroin = za | zb;\n  wire sy = sa ^ sb;\n\n  // leading-zero counts of fractions (parallel logic; don't-care when 0)\n  wire [3:0] lza = { ~|fa[9:2],\n                     ~|fa[9:6] & |fa[5:2],\n                     (~|fa[9:8] & |fa[7:6]) | (~|fa[9:4] & |fa[3:2]),\n                     (~fa[9] & fa[8]) | (~|fa[9:7] & fa[6]) | (~|fa[9:5] & fa[4])\n                       | (~|fa[9:3] & fa[2]) | (~|fa[9:1] & fa[0]) };\n  wire [3:0] lzb = { ~|fb[9:2],\n                     ~|fb[9:6] & |fb[5:2],\n                     (~|fb[9:8] & |fb[7:6]) | (~|fb[9:4] & |fb[3:2]),\n                     (~fb[9] & fb[8]) | (~|fb[9:7] & fb[6]) | (~|fb[9:5] & fb[4])\n                       | (~|fb[9:3] & fb[2]) | (~|fb[9:1] & fb[0]) };\n  wire [4:0] la = eaz ? ({1'b0, lza} + 5'd1) : 5'd0;\n  wire [4:0] lb = ebz ? ({1'b0, lzb} + 5'd1) : 5'd0;\n  wire [4:0] L  = la + lb;                    // 0..20\n\n  wire [5:0] eas = {1'b0, ea} + {5'b0, eaz};  // 1..31\n  wire [5:0] ebs = {1'b0, eb} + {5'b0, ebz};\n  wire [5:0] esum = eas + ebs;                // 2..62\n  wire signed [6:0] E0 = $signed({1'b0, esum}) - $signed({2'b0, L}); // -18..62\n\n  // raw significand product; Pn = P << L is the normalized product\n  wire [10:0] ma = {~eaz, fa};\n  wire [10:0] mb = {~ebz, fb};\n  wire [21:0] P = ma * mb;\n\n  // funnel shift u: sub: u = 26-esum (1..24); normal: u = 10-L (0..10)\n  wire is_sub = (E0 <= 7'sd15);\n  wire [5:0] u_sub  = 6'd26 - esum;\n  wire [5:0] u_norm = 6'd10 - {1'b0, L};\n  wire [4:0] u = is_sub ? u_sub[4:0] : u_norm[4:0];\n\n  // F[k] = P[k+u-24]; Qp = P>>u (12 bits), gp = P[u-1], stkp = |P[u-2:0]\n  wire [45:0] F = {P, 24'b0} >> u;\n  wire [11:0] Qp   = F[35:24];\n  wire        gp   = F[23];\n  wire        stkp = |F[22:0];\n\n  // conditional 1-bit realign when Qp[11] set (normal wide product only)\n  wire        r   = Qp[11];\n  wire [10:0] Q   = r ? Qp[11:1] : Qp[10:0];\n  wire        g   = r ? Qp[0] : gp;\n  wire        stk = stkp | (r & gp);\n\n  // round to nearest, ties to even (increment in parallel with sticky tree)\n  wire [11:0] Qinc = {1'b0, Q} + 12'd1;\n  wire rnd = g & (stk | Q[0]);\n  wire [11:0] Qr = rnd ? Qinc : {1'b0, Q};\n  wire carry = Qr[11];\n\n  // exponent (normal path): E0 - 15 + r + carry; overflow thresholds early\n  wire ovf_hi = (E0 >= 7'sd46);\n  wire ovf_45 = (E0 == 7'sd45);\n  wire ovf_44 = (E0 == 7'sd44);\n  wire ovf = ovf_hi | (ovf_45 & (r | carry)) | (ovf_44 & r & carry);\n  wire [5:0] expn = {1'b0, E0[4:0]} - 6'd15 + {5'b0, r} + {5'b0, carry};\n\n  wire [4:0] expc = is_sub ? {3'b0, Qr[11:10]} : (ovf ? 5'd31 : expn[4:0]);\n  wire [9:0] fracc = (ovf | carry) ? 10'd0 : Qr[9:0];\n\n  wire isinf = ~nanx & (infx | ovf);\n  assign y = nanx ? 16'h7E00 :\n             isinf ? {sy, 5'd31, 10'd0} :\n             zeroin ? {sy, 15'b0} : {sy, expc, fracc};\nendmodule\n")
+
+[TOOL RESULT]
+[Step 26/60]
+Replaced file: design_v4.v
+
+[ASSISTANT]
+  -> run_evaluation(filename='design_v4.v')
+
+[TOOL RESULT]
+[Step 27/60]
+=== Evaluation Result ===
+Correctness: PASS
+  Lint: OK
+  Sim:  OK
+  Checks (fails/tot): 0/18874371
+Cost: OK
+  area_delay_product: 101932.32883484727
+  Metrics:
+    area_delay_product: 101932.32883484727
+    delay: 1136.2333
+    area: 89.7107388375673
+    power_probabilistic_fixed_clock: 0.00538
+    target_delay: 500.0
+    worst_slack: -636.23
+  Worst timing path:
+    Startpoint: a[14] (input port clocked by VCLK)
+    Endpoint: y[0] (output port clocked by VCLK)
+    Path Group: VCLK
+    Path Type: max
+    
+      Delay    Time   Description
+    ---------------------------------------------------------
+       0.00    0.00   clock VCLK (rise edge)
+       0.00    0.00   clock network delay (ideal)
+       0.00    0.00 v input external delay
+       0.00    0.00 v a[14] (in)
+      73.85   73.85 ^ _1053_/Y (NOR5xp2_ASAP7_75t_R)
+      34.29  108.15 v _1366_/Y (OAI21xp5_ASAP7_75t_R)
+      32.56  140.71 ^ _1370_/Y (AOI22xp5_ASAP7_75t_R)
+      28.05  168.76 v _1377_/Y (OAI21xp5_ASAP7_75t_R)
+      20.82  189.58 ^ _1445_/Y (AOI21x1_ASAP7_75t_R)
+      28.96  218.54 ^ _1459_/Y (XOR2xp5_ASAP7_75t_R)
+      42.64  261.18 v _1460_/Y (XNOR2x2_ASAP7_75t_R)
+      27.65  288.83 v _1461_/Y (XOR2x1_ASAP7_75t_R)
+      26.97  315.80 v _1462_/Y (XNOR2x1_ASAP7_75t_R)
+      29.36  345.17 v _1463_/Y (XOR2x1_ASAP7_75t_R)
+      28.17  373.34 v _1464_/Y (XNOR2xp5_ASAP7_75t_R)
+      31.39  404.73 v _1467_/Y (XNOR2xp5_ASAP7_75t_R)
+      31.53  436.26 ^ _1468_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      30.62  466.88 v _1585_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      32.09  498.96 ^ _1688_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      30.25  529.21 v _1696_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      32.07  561.29 ^ _1699_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      31.36  592.64 v _1709_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      42.15  634.79 v _1718_/Y (OA211x2_ASAP7_75t_R)
+      26.32  661.11 v _1719_/Y (OA21x2_ASAP7_75t_R)
+      27.02  688.13 ^ _1725_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      41.97  730.09 v _1753_/Y (A2O1A1Ixp33_ASAP7_75t_R)
+      40.66  770.75 v _1756_/Y (OR2x2_ASAP7_75t_R)
+      28.57  799.32 v _1757_/Y (BUFx2_ASAP7_75t_R)
+      16.00  815.32 ^ _1873_/Y (NAND2xp33_ASAP7_75t_R)
+      19.47  834.79 v _1874_/Y (INVxp33_ASAP7_75t_R)
+      46.93  881.72 v _1892_/Y (OR4x1_ASAP7_75t_R)
+      43.54  925.26 v _1910_/Y (OR4x1_ASAP7_75t_R)
+      56.93  982.19 ^ _1919_/Y (NOR5xp2_ASAP7_75t_R)
+      35.22 1017.41 v _1942_/Y (A2O1A1Ixp33_ASAP7_75t_R)
+      28.26 1045.67 ^ _1943_/Y (AOI31xp67_ASAP7_75t_R)
+      48.79 1094.46 ^ _1946_/Y (OR5x2_ASAP7_75t_R)
+      20.86 1115.32 v _2052_/Y (AOI211xp5_ASAP7_75t_R)
+      20.91 1136.23 v _2053_/Y (BUFx3_ASAP7_75t_R)
+       0.00 1136.23 v y[0] (out)
+            1136.23   data arrival time
+    
+     500.00  500.00   clock VCLK (rise edge)
+       0.00  500.00   clock network delay (ideal)
+       0.00  500.00   clock reconvergence pessimism
+       0.00  500.00   output external delay
+             500.00   data required time
+    ---------------------------------------------------------
+             500.00   data required time
+            -1136.23   data arrival time
+    ---------------------------------------------------------
+            -636.23   slack (VIOLATED)
+
+Best so far: 101932.32883484727 area_delay_product (eval 12)
+
+[ASSISTANT]
+v4 passes at **101932** (area 89.7, delay 1136). Now v5 optimizations:
+1. Compute `D = ea+eb−la0−lb0−16` (=E0−16) via carry-save compression — `is_sub = D[5]` directly, no serial exponent adder chain; the `eaz` terms cancel algebraically.
+2. `u_sub`, `u_norm` via CSA with folded constants (parallel, no serial adds).
+3. Precompute exponent candidates D+1/+2/+3, select late by r/carry.
+4. Sticky via accumulate-OR *inside* the funnel stages (large shifts first), ready ~1 gate after the last shift stage instead of a 4-level OR tree after it.
+  -> create_file(content="// fp_mul_e5f10 -- IEEE binary16 multiplier.\n// Raw significand product; shift control via carry-save logic in parallel with\n// multiplier; 5-stage funnel with in-shift sticky accumulation; carry-select\n// rounding; precomputed exponent candidates.\nmodule fp_mul_e5f10 (a, b, y);\n  input  [15:0] a;\n  input  [15:0] b;\n  output [15:0] y;\n\n  wire       sa = a[15], sb = b[15];\n  wire [4:0] ea = a[14:10], eb = b[14:10];\n  wire [9:0] fa = a[9:0],  fb = b[9:0];\n\n  wire eaz = ~|ea, ebz = ~|eb;\n  wire eao = &ea,  ebo = &eb;\n  wire faz = ~|fa, fbz = ~|fb;\n  wire za = eaz & faz, zb = ebz & fbz;\n  wire ia = eao & faz, ib = ebo & fbz;\n  wire nanx = (eao & ~faz) | (ebo & ~fbz) | (ia & zb) | (za & ib);\n  wire infx = ia | ib;\n  wire zeroin = za | zb;\n  wire sy = sa ^ sb;\n\n  // leading-zero counts of fractions (parallel logic; don't-care when 0)\n  wire [3:0] lza = { ~|fa[9:2],\n                     ~|fa[9:6] & |fa[5:2],\n                     (~|fa[9:8] & |fa[7:6]) | (~|fa[9:4] & |fa[3:2]),\n                     (~fa[9] & fa[8]) | (~|fa[9:7] & fa[6]) | (~|fa[9:5] & fa[4])\n                       | (~|fa[9:3] & fa[2]) | (~|fa[9:1] & fa[0]) };\n  wire [3:0] lzb = { ~|fb[9:2],\n                     ~|fb[9:6] & |fb[5:2],\n                     (~|fb[9:8] & |fb[7:6]) | (~|fb[9:4] & |fb[3:2]),\n                     (~fb[9] & fb[8]) | (~|fb[9:7] & fb[6]) | (~|fb[9:5] & fb[4])\n                       | (~|fb[9:3] & fb[2]) | (~|fb[9:1] & fb[0]) };\n  wire [3:0] la0 = {4{eaz}} & lza;   // masked lz (no +1; folded into constants)\n  wire [3:0] lb0 = {4{ebz}} & lzb;\n\n  // D = E0 - 16 = ea + eb - la0 - lb0 - 16  (mod 64, signed)\n  //   = ea + eb + ~la0 + ~lb0 + 18 (mod 64)\n  wire [5:0] nla = {2'b0, ~la0};\n  wire [5:0] nlb = {2'b0, ~lb0};\n  wire [5:0] d_s1 = {1'b0, ea} ^ {1'b0, eb} ^ nla;\n  wire [5:0] d_c1 = (({1'b0, ea} & {1'b0, eb}) | ({1'b0, ea} & nla) | ({1'b0, eb} & nla)) << 1;\n  wire [5:0] d_s2 = d_s1 ^ d_c1 ^ nlb;\n  wire [5:0] d_c2 = ((d_s1 & d_c1) | (d_s1 & nlb) | (d_c1 & nlb)) << 1;\n  wire [5:0] d_s3 = d_s2 ^ d_c2 ^ 6'd18;\n  wire [5:0] d_c3 = ((d_s2 & d_c2) | (d_s2 & 6'd18) | (d_c2 & 6'd18)) << 1;\n  wire [5:0] D = d_s3 + d_c3;\n  wire is_sub = D[5];\n\n  // u_sub = 26 - ea - eb - eaz - ebz (mod 32) = ~ea + ~eb + (28-eaz-ebz)\n  wire [4:0] cs = 5'd28 - {4'b0, eaz} - {4'b0, ebz};\n  wire [4:0] us_s = ~ea ^ ~eb ^ cs;\n  wire [4:0] us_c = ((~ea & ~eb) | (~ea & cs) | (~eb & cs)) << 1;\n  wire [4:0] u_sub = us_s + us_c;\n\n  // u_norm = 10 - eaz - ebz - la0 - lb0 (mod 32) = ~la0 + ~lb0 + (12-eaz-ebz)\n  wire [4:0] cn = 5'd12 - {4'b0, eaz} - {4'b0, ebz};\n  wire [4:0] un_s = {1'b0, ~la0} ^ {1'b0, ~lb0} ^ cn;\n  wire [4:0] un_c = (({1'b0, ~la0} & {1'b0, ~lb0}) | ({1'b0, ~la0} & cn) | ({1'b0, ~lb0} & cn)) << 1;\n  wire [4:0] u_norm = un_s + un_c;\n\n  wire [4:0] u = is_sub ? u_sub : u_norm;\n\n  // raw significand product\n  wire [10:0] ma = {~eaz, fa};\n  wire [10:0] mb = {~ebz, fb};\n  wire [21:0] P = ma * mb;\n\n  // funnel shift, large stages first, sticky accumulated in-shift\n  wire [45:0] f0 = {P, 24'b0};\n  wire [45:0] f1 = u[4] ? (f0 >> 16) : f0;\n  wire        a1 = u[4] & (|f0[39:24]);\n  wire [45:0] f2 = u[3] ? (f1 >> 8) : f1;\n  wire        a2 = a1 | (u[3] & (|f1[31:24]));\n  wire [45:0] f3 = u[2] ? (f2 >> 4) : f2;\n  wire        a3 = a2 | (u[2] & (|f2[27:24]));\n  wire [45:0] f4 = u[1] ? (f3 >> 2) : f3;\n  wire        a4 = a3 | (u[1] & (|f3[25:24]));\n  wire [45:0] f5 = u[0] ? (f4 >> 1) : f4;\n  wire        stkp = a4 | (u[0] & f4[24]);\n\n  wire [11:0] Qp = f5[35:24];\n  wire        gp = f5[23];\n\n  // conditional 1-bit realign when Qp[11] set (normal wide product only)\n  wire        r   = Qp[11];\n  wire [10:0] Q   = r ? Qp[11:1] : Qp[10:0];\n  wire        g   = r ? Qp[0] : gp;\n  wire        stk = stkp | (r & gp);\n\n  // round to nearest, ties to even\n  wire [11:0] Qinc = {1'b0, Q} + 12'd1;\n  wire rnd = g & (stk | Q[0]);\n  wire [11:0] Qr = rnd ? Qinc : {1'b0, Q};\n  wire carry = Qr[11];\n\n  // exponent candidates precomputed; overflow from D\n  wire [4:0] D1 = D[4:0] + 5'd1;\n  wire [4:0] D2 = D[4:0] + 5'd2;\n  wire [4:0] D3 = D[4:0] + 5'd3;\n  wire [4:0] expn = carry ? (r ? D3 : D2) : (r ? D2 : D1);\n  wire ovf_hi = ~D[5] & (&D[4:1]);\n  wire ovf_45 = (D == 6'd29);\n  wire ovf_44 = (D == 6'd28);\n  wire ovf = ovf_hi | (ovf_45 & (r | carry)) | (ovf_44 & r & carry);\n\n  wire [4:0] expc = is_sub ? {4'b0, Qr[10]} : (ovf ? 5'd31 : expn);\n  wire [9:0] fracc = (ovf | carry) ? 10'd0 : Qr[9:0];\n\n  wire isinf = ~nanx & (infx | ovf);\n  assign y = nanx ? 16'h7E00 :\n             isinf ? {sy, 5'd31, 10'd0} :\n             zeroin ? {sy, 15'b0} : {sy, expc, fracc};\nendmodule\n", filename='design_v5.v')
+
+[TOOL RESULT]
+[Step 28/60]
+Created file: design_v5.v
+
+[ASSISTANT]
+Two bugs to fix before evaluating: (1) the in-shift sticky windows must exclude each stage's new guard bit; (2) D=E0−16 ranges to +46, needing 7 signed bits, not 6.
+  -> edit_file(filename='design_v5.v', new_string="  // D = E0 - 16 = ea + eb - la0 - lb0 - 16  (mod 128, signed 7-bit)\n  //   = ea + eb + ~la0 + ~lb0 + 18\n  wire [6:0] nla = {3'b0, ~la0};\n  wire [6:0] nlb = {3'b0, ~lb0};\n  wire [6:0] d_s1 = {2'b0, ea} ^ {2'b0, eb} ^ nla;\n  wire [6:0] d_c1 = (({2'b0, ea} & {2'b0, eb}) | ({2'b0, ea} & nla) | ({2'b0, eb} & nla)) << 1;\n  wire [6:0] d_s2 = d_s1 ^ d_c1 ^ nlb;\n  wire [6:0] d_c2 = ((d_s1 & d_c1) | (d_s1 & nlb) | (d_c1 & nlb)) << 1;\n  wire [6:0] d_s3 = d_s2 ^ d_c2 ^ 7'd18;\n  wire [6:0] d_c3 = ((d_s2 & d_c2) | (d_s2 & 7'd18) | (d_c2 & 7'd18)) << 1;\n  wire [6:0] D = d_s3 + d_c3;\n  wire is_sub = D[6];", old_string="  // D = E0 - 16 = ea + eb - la0 - lb0 - 16  (mod 64, signed)\n  //   = ea + eb + ~la0 + ~lb0 + 18 (mod 64)\n  wire [5:0] nla = {2'b0, ~la0};\n  wire [5:0] nlb = {2'b0, ~lb0};\n  wire [5:0] d_s1 = {1'b0, ea} ^ {1'b0, eb} ^ nla;\n  wire [5:0] d_c1 = (({1'b0, ea} & {1'b0, eb}) | ({1'b0, ea} & nla) | ({1'b0, eb} & nla)) << 1;\n  wire [5:0] d_s2 = d_s1 ^ d_c1 ^ nlb;\n  wire [5:0] d_c2 = ((d_s1 & d_c1) | (d_s1 & nlb) | (d_c1 & nlb)) << 1;\n  wire [5:0] d_s3 = d_s2 ^ d_c2 ^ 6'd18;\n  wire [5:0] d_c3 = ((d_s2 & d_c2) | (d_s2 & 6'd18) | (d_c2 & 6'd18)) << 1;\n  wire [5:0] D = d_s3 + d_c3;\n  wire is_sub = D[5];")
+  -> edit_file(filename='design_v5.v', new_string='  wire [45:0] f1 = u[4] ? (f0 >> 16) : f0;\n  wire        a1 = u[4] & (|f0[38:24]);\n  wire [45:0] f2 = u[3] ? (f1 >> 8) : f1;\n  wire        a2 = a1 | (u[3] & (|f1[30:24]));\n  wire [45:0] f3 = u[2] ? (f2 >> 4) : f2;\n  wire        a3 = a2 | (u[2] & (|f2[26:24]));\n  wire [45:0] f4 = u[1] ? (f3 >> 2) : f3;\n  wire        stkp = a3 | (u[1] & f3[24]);\n  wire [45:0] f5 = u[0] ? (f4 >> 1) : f4;', old_string='  wire [45:0] f1 = u[4] ? (f0 >> 16) : f0;\n  wire        a1 = u[4] & (|f0[39:24]);\n  wire [45:0] f2 = u[3] ? (f1 >> 8) : f1;\n  wire        a2 = a1 | (u[3] & (|f1[31:24]));\n  wire [45:0] f3 = u[2] ? (f2 >> 4) : f2;\n  wire        a3 = a2 | (u[2] & (|f2[27:24]));\n  wire [45:0] f4 = u[1] ? (f3 >> 2) : f3;\n  wire        a4 = a3 | (u[1] & (|f3[25:24]));\n  wire [45:0] f5 = u[0] ? (f4 >> 1) : f4;\n  wire        stkp = a4 | (u[0] & f4[24]);')
+  -> edit_file(filename='design_v5.v', new_string="  wire ovf_hi = ~D[6] & (D[5] | (&D[4:1]));\n  wire ovf_45 = (D == 7'd29);\n  wire ovf_44 = (D == 7'd28);", old_string="  wire ovf_hi = ~D[5] & (&D[4:1]);\n  wire ovf_45 = (D == 6'd29);\n  wire ovf_44 = (D == 6'd28);")
+
+[TOOL RESULT]
+[Step 29/60]
+Edited file: design_v5.v
+
+[TOOL RESULT]
+[Step 29/60]
+Edited file: design_v5.v
+
+[TOOL RESULT]
+[Step 29/60]
+Edited file: design_v5.v
+
+[ASSISTANT]
+  -> edit_file(filename='design_v5.v', new_string="  wire [6:0] d_s3 = d_s2 ^ d_c2 ^ 7'd82;\n  wire [6:0] d_c3 = ((d_s2 & d_c2) | (d_s2 & 7'd82) | (d_c2 & 7'd82)) << 1;", old_string="  wire [6:0] d_s3 = d_s2 ^ d_c2 ^ 7'd18;\n  wire [6:0] d_c3 = ((d_s2 & d_c2) | (d_s2 & 7'd18) | (d_c2 & 7'd18)) << 1;")
+  -> edit_file(filename='design_v5.v', new_string='  wire [45:0] f1 = u[4] ? (f0 >> 16) : f0;\n  wire        a1 = u[4] & (|f0[38:23]);\n  wire [45:0] f2 = u[3] ? (f1 >> 8) : f1;\n  wire        a2 = a1 | (u[3] & (|f1[30:23]));\n  wire [45:0] f3 = u[2] ? (f2 >> 4) : f2;\n  wire        a3 = a2 | (u[2] & (|f2[26:23]));\n  wire [45:0] f4 = u[1] ? (f3 >> 2) : f3;\n  wire        a4 = a3 | (u[1] & (|f3[24:23]));\n  wire [45:0] f5 = u[0] ? (f4 >> 1) : f4;\n  wire        stkp = a4 | (u[0] & f4[23]);', old_string='  wire [45:0] f1 = u[4] ? (f0 >> 16) : f0;\n  wire        a1 = u[4] & (|f0[38:24]);\n  wire [45:0] f2 = u[3] ? (f1 >> 8) : f1;\n  wire        a2 = a1 | (u[3] & (|f1[30:24]));\n  wire [45:0] f3 = u[2] ? (f2 >> 4) : f2;\n  wire        a3 = a2 | (u[2] & (|f2[26:24]));\n  wire [45:0] f4 = u[1] ? (f3 >> 2) : f3;\n  wire        stkp = a3 | (u[1] & f3[24]);\n  wire [45:0] f5 = u[0] ? (f4 >> 1) : f4;')
+  -> edit_file(filename='design_v5.v', new_string="  wire [4:0] expc = is_sub ? {3'b0, Qr[11:10]} : (ovf ? 5'd31 : expn);", old_string="  wire [4:0] expc = is_sub ? {4'b0, Qr[10]} : (ovf ? 5'd31 : expn);")
+
+[TOOL RESULT]
+[Step 30/60]
+Edited file: design_v5.v
+
+[TOOL RESULT]
+[Step 30/60]
+Edited file: design_v5.v
+
+[TOOL RESULT]
+[Step 30/60]
+Edited file: design_v5.v
+
+[ASSISTANT]
+All the math checks out now (verified sticky windows, mod-32 shift arithmetic, D signed range, sub-path exponent). Evaluating v5:
+  -> run_evaluation(filename='design_v5.v')
+
+[TOOL RESULT]
+[Step 31/60]
+=== Evaluation Result ===
+Correctness: PASS
+  Lint: OK
+  Sim:  OK
+  Checks (fails/tot): 0/18874371
+Cost: OK
+  area_delay_product: 101140.1255418376
+  Metrics:
+    area_delay_product: 101140.1255418376
+    delay: 1127.7692
+    area: 89.68158160538309
+    power_probabilistic_fixed_clock: 0.00505
+    target_delay: 500.0
+    worst_slack: -627.77
+  Worst timing path:
+    Startpoint: a[14] (input port clocked by VCLK)
+    Endpoint: y[10] (output port clocked by VCLK)
+    Path Group: VCLK
+    Path Type: max
+    
+      Delay    Time   Description
+    ---------------------------------------------------------
+       0.00    0.00   clock VCLK (rise edge)
+       0.00    0.00   clock network delay (ideal)
+       0.00    0.00 v input external delay
+       0.00    0.00 v a[14] (in)
+      80.07   80.07 ^ _1055_/Y (NOR5xp2_ASAP7_75t_R)
+      35.32  115.39 ^ _1345_/Y (OR3x1_ASAP7_75t_R)
+      31.00  146.39 v _1347_/Y (NAND4xp25_ASAP7_75t_R)
+      35.79  182.18 v _1356_/Y (AO21x1_ASAP7_75t_R)
+      21.99  204.16 ^ _1363_/Y (AOI21xp5_ASAP7_75t_R)
+      24.13  228.30 v _1391_/Y (NOR3xp33_ASAP7_75t_R)
+      34.74  263.03 ^ _1445_/Y (NOR3xp33_ASAP7_75t_R)
+      28.79  291.82 v _1475_/Y (OAI21xp5_ASAP7_75t_R)
+      26.64  318.47 ^ _1508_/Y (AOI21xp5_ASAP7_75t_R)
+      23.79  342.26 v _1509_/Y (NOR3xp33_ASAP7_75t_R)
+      32.37  374.62 ^ _1511_/Y (NOR3xp33_ASAP7_75t_R)
+      26.36  400.98 v _1546_/Y (OAI21xp33_ASAP7_75t_R)
+      46.25  447.24 ^ _1645_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      29.88  477.12 v _1654_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      32.92  510.04 ^ _1661_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      26.99  537.03 v _1663_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      33.48  570.52 ^ _1673_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      34.88  605.40 v _1675_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      32.50  637.90 v _1709_/Y (OA21x2_ASAP7_75t_R)
+      24.39  662.29 ^ _1713_/Y (OAI32xp33_ASAP7_75t_R)
+      39.12  701.40 ^ _1722_/Y (AO221x1_ASAP7_75t_R)
+      38.37  739.78 v _1768_/Y (AOI221x1_ASAP7_75t_R)
+      40.02  779.80 ^ _1838_/Y (OAI211xp5_ASAP7_75t_R)
+      24.65  804.46 v _1848_/Y (NAND3x1_ASAP7_75t_R)
+      50.45  854.91 v _1872_/Y (OR4x1_ASAP7_75t_R)
+      32.12  887.03 ^ _1888_/Y (NOR4xp75_ASAP7_75t_R)
+      31.35  918.38 v _1901_/Y (NAND4xp75_ASAP7_75t_R)
+      45.97  964.35 ^ _1907_/Y (NOR4xp75_ASAP7_75t_R)
+      63.96 1028.31 v _1933_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      65.32 1093.63 v _1979_/Y (OA211x2_ASAP7_75t_R)
+      15.90 1109.53 ^ _1983_/Y (OAI21x1_ASAP7_75t_R)
+      18.24 1127.77 ^ _1984_/Y (BUFx6f_ASAP7_75t_R)
+       0.00 1127.77 ^ y[10] (out)
+            1127.77   data arrival time
+    
+     500.00  500.00   clock VCLK (rise edge)
+       0.00  500.00   clock network delay (ideal)
+       0.00  500.00   clock reconvergence pessimism
+       0.00  500.00   output external delay
+             500.00   data required time
+    ---------------------------------------------------------
+             500.00   data required time
+            -1127.77   data arrival time
+    ---------------------------------------------------------
+            -627.77   slack (VIOLATED)
+
+Best so far: 101140.1255418376 area_delay_product (eval 13)
+
+[ASSISTANT]
+v5 passes at 101140. Now v6 — several structural cuts:
+1. **Deep-subnormal bypass**: when esum≤10 the result is always exp=0 with frac≤64; handle with a narrow 7-bit-input shifter (shift 0..8). Main funnel then only needs u∈[0,15] → **4 stages instead of 5**.
+2. **Parallel dual rounding**: compute both realign cases' round+increment concurrently (rnd0/rnd1 don't need r), single final mux by r — removes a serial mux level.
+  -> create_file(content="// fp_mul_e5f10 -- IEEE binary16 multiplier.\n// Raw significand product; input-parallel shift control; 4-stage main funnel\n// with in-shift sticky; narrow deep-subnormal bypass; parallel dual rounding.\nmodule fp_mul_e5f10 (a, b, y);\n  input  [15:0] a;\n  input  [15:0] b;\n  output [15:0] y;\n\n  wire       sa = a[15], sb = b[15];\n  wire [4:0] ea = a[14:10], eb = b[14:10];\n  wire [9:0] fa = a[9:0],  fb = b[9:0];\n\n  wire eaz = ~|ea, ebz = ~|eb;\n  wire eao = &ea,  ebo = &eb;\n  wire faz = ~|fa, fbz = ~|fb;\n  wire za = eaz & faz, zb = ebz & fbz;\n  wire ia = eao & faz, ib = ebo & fbz;\n  wire nanx = (eao & ~faz) | (ebo & ~fbz) | (ia & zb) | (za & ib);\n  wire infx = ia | ib;\n  wire zeroin = za | zb;\n  wire sy = sa ^ sb;\n\n  // leading-zero counts of fractions (parallel logic; don't-care when 0)\n  wire [3:0] lza = { ~|fa[9:2],\n                     ~|fa[9:6] & |fa[5:2],\n                     (~|fa[9:8] & |fa[7:6]) | (~|fa[9:4] & |fa[3:2]),\n                     (~fa[9] & fa[8]) | (~|fa[9:7] & fa[6]) | (~|fa[9:5] & fa[4])\n                       | (~|fa[9:3] & fa[2]) | (~|fa[9:1] & fa[0]) };\n  wire [3:0] lzb = { ~|fb[9:2],\n                     ~|fb[9:6] & |fb[5:2],\n                     (~|fb[9:8] & |fb[7:6]) | (~|fb[9:4] & |fb[3:2]),\n                     (~fb[9] & fb[8]) | (~|fb[9:7] & fb[6]) | (~|fb[9:5] & fb[4])\n                       | (~|fb[9:3] & fb[2]) | (~|fb[9:1] & fb[0]) };\n  wire [3:0] la0 = {4{eaz}} & lza;\n  wire [3:0] lb0 = {4{ebz}} & lzb;\n\n  // D = E0 - 16 = ea + eb + ~la0 + ~lb0 + 82 (mod 128, signed 7-bit)\n  wire [6:0] nla = {3'b0, ~la0};\n  wire [6:0] nlb = {3'b0, ~lb0};\n  wire [6:0] d_s1 = {2'b0, ea} ^ {2'b0, eb} ^ nla;\n  wire [6:0] d_c1 = (({2'b0, ea} & {2'b0, eb}) | ({2'b0, ea} & nla) | ({2'b0, eb} & nla)) << 1;\n  wire [6:0] d_s2 = d_s1 ^ d_c1 ^ nlb;\n  wire [6:0] d_c2 = ((d_s1 & d_c1) | (d_s1 & nlb) | (d_c1 & nlb)) << 1;\n  wire [6:0] d_s3 = d_s2 ^ d_c2 ^ 7'd82;\n  wire [6:0] d_c3 = ((d_s2 & d_c2) | (d_s2 & 7'd82) | (d_c2 & 7'd82)) << 1;\n  wire [6:0] D = d_s3 + d_c3;\n  wire is_sub = D[6];\n\n  wire [5:0] eas = {1'b0, ea} + {5'b0, eaz};\n  wire [5:0] ebs = {1'b0, eb} + {5'b0, ebz};\n  wire [5:0] esum = eas + ebs;                // 2..62\n  wire deep = (esum <= 6'd10);                // result exp always 0\n\n  // u_sub = ~ea + ~eb + (28-eaz-ebz) (mod 32)\n  wire [4:0] cs = 5'd28 - {4'b0, eaz} - {4'b0, ebz};\n  wire [4:0] us_s = ~ea ^ ~eb ^ cs;\n  wire [4:0] us_c = ((~ea & ~eb) | (~ea & cs) | (~eb & cs)) << 1;\n  wire [4:0] u_sub = us_s + us_c;\n\n  // u_norm = ~la0 + ~lb0 + (12-eaz-ebz) (mod 32)\n  wire [4:0] cn = 5'd12 - {4'b0, eaz} - {4'b0, ebz};\n  wire [4:0] un_s = {1'b0, ~la0} ^ {1'b0, ~lb0} ^ cn;\n  wire [4:0] un_c = (({1'b0, ~la0} & {1'b0, ~lb0}) | ({1'b0, ~la0} & cn) | ({1'b0, ~lb0} & cn)) << 1;\n  wire [4:0] u_norm = un_s + un_c;\n\n  wire [3:0] u = is_sub ? u_sub[3:0] : u_norm[3:0];\n\n  // raw significand product\n  wire [10:0] ma = {~eaz, fa};\n  wire [10:0] mb = {~ebz, fb};\n  wire [21:0] P = ma * mb;\n\n  // main funnel: 4 stages (8,4,2,1), sticky accumulated in-shift\n  wire [45:0] f0 = {P, 24'b0};\n  wire [45:0] f1 = u[3] ? (f0 >> 8) : f0;\n  wire        a1 = u[3] & (|f0[30:23]);\n  wire [45:0] f2 = u[2] ? (f1 >> 4) : f1;\n  wire        a2 = a1 | (u[2] & (|f1[26:23]));\n  wire [45:0] f3 = u[1] ? (f2 >> 2) : f2;\n  wire        a3 = a2 | (u[1] & (|f2[24:23]));\n  wire [45:0] f4 = u[0] ? (f3 >> 1) : f3;\n  wire        stkp = a3 | (u[0] & f3[23]);\n\n  wire [11:0] Qp = f4[35:24];\n  wire        gp = f4[23];\n\n  // parallel dual rounding (r = Qp[11] selects realign case at the end)\n  wire        r    = Qp[11];\n  wire        rnd0 = gp & (stkp | Qp[0]);\n  wire        rnd1 = Qp[0] & (stkp | gp | Qp[1]);\n  wire [11:0] Qr0  = {1'b0, Qp[10:0]} + {11'b0, rnd0};\n  wire [11:0] Qr1  = {1'b0, Qp[11:1]} + {11'b0, rnd1};\n  wire [11:0] Qr   = r ? Qr1 : Qr0;\n  wire        carry = Qr[11];\n\n  // exponent candidates precomputed; overflow from D\n  wire [4:0] D1 = D[4:0] + 5'd1;\n  wire [4:0] D2 = D[4:0] + 5'd2;\n  wire [4:0] D3 = D[4:0] + 5'd3;\n  wire [4:0] expn0 = Qr0[11] ? D2 : D1;\n  wire [4:0] expn1 = Qr1[11] ? D3 : D2;\n  wire [4:0] expn  = r ? expn1 : expn0;\n  wire ovf_hi = ~D[6] & (D[5] | (&D[4:1]));\n  wire ovf_45 = (D == 7'd29);\n  wire ovf_44 = (D == 7'd28);\n  wire ovf = ovf_hi | (ovf_45 & (r | carry)) | (ovf_44 & r & carry);\n\n  wire [4:0] expc = is_sub ? {3'b0, Qr[11:10]} : (ovf ? 5'd31 : expn);\n  wire [9:0] fracc = (ovf | carry) ? 10'd0 : Qr[9:0];\n\n  // deep-subnormal bypass: u = 16+ud, ud = 10-esum in 0..8; exp = 0 always\n  wire [3:0] ud = 4'd10 - esum[3:0];\n  wire [16:0] fd0 = {P[21:15], 10'b0};\n  wire [16:0] fd1 = ud[3] ? (fd0 >> 8) : fd0;\n  wire        b1  = ud[3] & (|fd0[17:10]);\n  wire [16:0] fd2 = ud[2] ? (fd1 >> 4) : fd1;\n  wire        b2  = b1 | (ud[2] & (|fd1[13:10]));\n  wire [16:0] fd3 = ud[1] ? (fd2 >> 2) : fd2;\n  wire        b3  = b2 | (ud[1] & (|fd2[11:10]));\n  wire [16:0] fd4 = ud[0] ? (fd3 >> 1) : fd3;\n  wire        stkdeep = b3 | (ud[0] & fd3[10]) | (|P[14:0]);\n  wire [6:0]  Qd  = fd4[16:10];\n  wire        gd  = fd4[10];\n  wire        rndd = gd & (stkdeep | Qd[0]);\n  wire [6:0]  fracd = Qd + {6'b0, rndd};\n\n  wire isinf = ~nanx & (infx | ovf);\n  assign y = nanx ? 16'h7E00 :\n             isinf ? {sy, 5'd31, 10'd0} :\n             zeroin ? {sy, 15'b0} :\n             deep ? {sy, 8'b0, fracd} : {sy, expc, fracc};\nendmodule\n", filename='design_v6.v')
+
+[TOOL RESULT]
+[Step 32/60]
+Created file: design_v6.v
+
+[ASSISTANT]
+Checking v6 math: the deep funnel's Qd must be `fd4[16:11]` (6 bits — bit 10 is the guard). Fixing:
+  -> edit_file(filename='design_v6.v', new_string="  wire [5:0]  Qd  = fd4[16:11];\n  wire        gd  = fd4[10];\n  wire        rndd = gd & (stkdeep | Qd[0]);\n  wire [6:0]  fracd = {1'b0, Qd} + {6'b0, rndd};", old_string="  wire [6:0]  Qd  = fd4[16:10];\n  wire        gd  = fd4[10];\n  wire        rndd = gd & (stkdeep | Qd[0]);\n  wire [6:0]  fracd = Qd + {6'b0, rndd};")
+
+[TOOL RESULT]
+[Step 33/60]
+Edited file: design_v6.v
+
+[ASSISTANT]
+Re-derived carefully: the subnormal frac = P>>(26−esum) with L cancelling exactly, so the deep bypass (Q = P>>(16+ud), ud=10−esum) is correct, and non-deep sub cases have u_sub≤15 (4 stages suffice). Evaluating v6:
+  -> run_evaluation(filename='design_v6.v')
+
+[TOOL RESULT]
+[Step 34/60]
+=== Evaluation Result ===
+Correctness: PASS
+  Lint: OK
+  Sim:  OK
+  Checks (fails/tot): 0/18874371
+Cost: OK
+  area_delay_product: 97944.76485337765
+  Metrics:
+    area_delay_product: 97944.76485337765
+    delay: 1033.0229
+    area: 94.81374019237876
+    power_probabilistic_fixed_clock: 0.00499
+    target_delay: 500.0
+    worst_slack: -533.02
+  Worst timing path:
+    Startpoint: a[14] (input port clocked by VCLK)
+    Endpoint: y[3] (output port clocked by VCLK)
+    Path Group: VCLK
+    Path Type: max
+    
+      Delay    Time   Description
+    ---------------------------------------------------------
+       0.00    0.00   clock VCLK (rise edge)
+       0.00    0.00   clock network delay (ideal)
+       0.00    0.00 v input external delay
+       0.00    0.00 v a[14] (in)
+      89.79   89.79 ^ _1083_/Y (NOR5xp2_ASAP7_75t_R)
+      37.30  127.09 v _1232_/Y (OAI21xp5_ASAP7_75t_R)
+      36.84  163.93 ^ _1234_/Y (AOI22xp5_ASAP7_75t_R)
+      19.90  183.82 v _1242_/Y (NOR3xp33_ASAP7_75t_R)
+      28.74  212.56 ^ _1243_/Y (AOI21xp5_ASAP7_75t_R)
+      32.79  245.35 ^ _1317_/Y (XOR2xp5_ASAP7_75t_R)
+      28.64  273.98 ^ _1318_/Y (XNOR2xp5_ASAP7_75t_R)
+      32.35  306.33 ^ _1408_/Y (XOR2xp5_ASAP7_75t_R)
+      42.69  349.03 v _1409_/Y (XNOR2x2_ASAP7_75t_R)
+      27.42  376.44 v _1410_/Y (XOR2x1_ASAP7_75t_R)
+      17.37  393.81 ^ _1532_/Y (NAND2xp5_ASAP7_75t_R)
+      19.64  413.46 v _1533_/Y (OAI21xp33_ASAP7_75t_R)
+      35.70  449.16 v _1536_/Y (XNOR2xp5_ASAP7_75t_R)
+      33.38  482.54 ^ _1538_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      28.45  511.00 v _1540_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      33.49  544.49 ^ _1549_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      34.89  579.37 v _1572_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      36.47  615.85 ^ _1604_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      42.30  658.15 v _1609_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      37.52  695.67 v _1843_/Y (OR3x1_ASAP7_75t_R)
+      24.46  720.13 ^ _1849_/Y (AOI311xp33_ASAP7_75t_R)
+      24.87  745.00 v _1850_/Y (NOR3xp33_ASAP7_75t_R)
+      49.98  794.98 v _1851_/Y (OR4x1_ASAP7_75t_R)
+      51.60  846.58 v _1881_/Y (OR5x1_ASAP7_75t_R)
+      33.26  879.85 ^ _1891_/Y (OAI31xp67_ASAP7_75t_R)
+      54.69  934.53 v _1911_/Y (AOI31xp67_ASAP7_75t_R)
+      42.07  976.60 v _1924_/Y (AND3x2_ASAP7_75t_R)
+      39.28 1015.88 v _1977_/Y (OA211x2_ASAP7_75t_R)
+      17.14 1033.02 v _1978_/Y (BUFx3_ASAP7_75t_R)
+       0.00 1033.02 v y[3] (out)
+            1033.02   data arrival time
+    
+     500.00  500.00   clock VCLK (rise edge)
+       0.00  500.00   clock network delay (ideal)
+       0.00  500.00   clock reconvergence pessimism
+       0.00  500.00   output external delay
+             500.00   data required time
+    ---------------------------------------------------------
+             500.00   data required time
+            -1033.02   data arrival time
+    ---------------------------------------------------------
+            -533.02   slack (VIOLATED)
+
+Best so far: 97944.76485337765 area_delay_product (eval 14)
+
+[ASSISTANT]
+v6 passes at **97945**. Now v7 refinements:
+- `eas = ea | eaz` (no adder — ea=0→1, else unchanged)
+- Direct-encoded constants cs/cn (no subtractors)
+- Single 13-bit incrementer shared by both rounding cases (valid since rnd1⟹Qp[0]=1)
+- Zero-product handled by masking expc with |Qr instead of a full 16-bit mux level
+- Balanced 2-level output mux (deep and special are mutually exclusive)
+  -> create_file(content="// fp_mul_e5f10 -- IEEE binary16 multiplier.\n// Raw significand product; input-parallel shift control; 4-stage main funnel\n// with in-shift sticky; narrow deep-subnormal bypass; shared incrementer.\nmodule fp_mul_e5f10 (a, b, y);\n  input  [15:0] a;\n  input  [15:0] b;\n  output [15:0] y;\n\n  wire       sa = a[15], sb = b[15];\n  wire [4:0] ea = a[14:10], eb = b[14:10];\n  wire [9:0] fa = a[9:0],  fb = b[9:0];\n\n  wire eaz = ~|ea, ebz = ~|eb;\n  wire eao = &ea,  ebo = &eb;\n  wire faz = ~|fa, fbz = ~|fb;\n  wire za = eaz & faz, zb = ebz & fbz;\n  wire ia = eao & faz, ib = ebo & fbz;\n  wire nanx = (eao & ~faz) | (ebo & ~fbz) | (ia & zb) | (za & ib);\n  wire infx = ia | ib;\n  wire sy = sa ^ sb;\n  wire subany = eaz | ebz;\n  wire subxor = eaz ^ ebz;\n\n  // leading-zero counts of fractions (parallel logic; don't-care when 0)\n  wire [3:0] lza = { ~|fa[9:2],\n                     ~|fa[9:6] & |fa[5:2],\n                     (~|fa[9:8] & |fa[7:6]) | (~|fa[9:4] & |fa[3:2]),\n                     (~fa[9] & fa[8]) | (~|fa[9:7] & fa[6]) | (~|fa[9:5] & fa[4])\n                       | (~|fa[9:3] & fa[2]) | (~|fa[9:1] & fa[0]) };\n  wire [3:0] lzb = { ~|fb[9:2],\n                     ~|fb[9:6] & |fb[5:2],\n                     (~|fb[9:8] & |fb[7:6]) | (~|fb[9:4] & |fb[3:2]),\n                     (~fb[9] & fb[8]) | (~|fb[9:7] & fb[6]) | (~|fb[9:5] & fb[4])\n                       | (~|fb[9:3] & fb[2]) | (~|fb[9:1] & fb[0]) };\n  wire [3:0] la0 = {4{eaz}} & lza;\n  wire [3:0] lb0 = {4{ebz}} & lzb;\n\n  // D = E0 - 16 = ea + eb + ~la0 + ~lb0 + 82 (mod 128, signed 7-bit)\n  wire [6:0] nla = {3'b0, ~la0};\n  wire [6:0] nlb = {3'b0, ~lb0};\n  wire [6:0] d_s1 = {2'b0, ea} ^ {2'b0, eb} ^ nla;\n  wire [6:0] d_c1 = (({2'b0, ea} & {2'b0, eb}) | ({2'b0, ea} & nla) | ({2'b0, eb} & nla)) << 1;\n  wire [6:0] d_s2 = d_s1 ^ d_c1 ^ nlb;\n  wire [6:0] d_c2 = ((d_s1 & d_c1) | (d_s1 & nlb) | (d_c1 & nlb)) << 1;\n  wire [6:0] d_s3 = d_s2 ^ d_c2 ^ 7'd82;\n  wire [6:0] d_c3 = ((d_s2 & d_c2) | (d_s2 & 7'd82) | (d_c2 & 7'd82)) << 1;\n  wire [6:0] D = d_s3 + d_c3;\n  wire is_sub = D[6];\n\n  wire [5:0] eas = {1'b0, ea | {4'b0, eaz}};  // max(ea,1), no adder\n  wire [5:0] ebs = {1'b0, eb | {4'b0, ebz}};\n  wire [5:0] esum = eas + ebs;                // 2..62\n  wire deep = (esum <= 6'd10);                // result exp always 0\n\n  // u_sub = ~ea + ~eb + cs (mod 32), cs = 28-eaz-ebz\n  wire [4:0] cs = {2'b11, ~subany, subany, subxor};\n  wire [4:0] us_s = ~ea ^ ~eb ^ cs;\n  wire [4:0] us_c = ((~ea & ~eb) | (~ea & cs) | (~eb & cs)) << 1;\n  wire [4:0] u_sub = us_s + us_c;\n\n  // u_norm = ~la0 + ~lb0 + cn (mod 32), cn = 12-eaz-ebz\n  wire [4:0] cn = {2'b01, ~subany, subany, subxor};\n  wire [4:0] un_s = {1'b0, ~la0} ^ {1'b0, ~lb0} ^ cn;\n  wire [4:0] un_c = (({1'b0, ~la0} & {1'b0, ~lb0}) | ({1'b0, ~la0} & cn) | ({1'b0, ~lb0} & cn)) << 1;\n  wire [4:0] u_norm = un_s + un_c;\n\n  wire [3:0] u = is_sub ? u_sub[3:0] : u_norm[3:0];\n\n  // raw significand product\n  wire [10:0] ma = {~eaz, fa};\n  wire [10:0] mb = {~ebz, fb};\n  wire [21:0] P = ma * mb;\n\n  // main funnel: 4 stages (8,4,2,1), sticky accumulated in-shift\n  wire [45:0] f0 = {P, 24'b0};\n  wire [45:0] f1 = u[3] ? (f0 >> 8) : f0;\n  wire        a1 = u[3] & (|f0[30:23]);\n  wire [45:0] f2 = u[2] ? (f1 >> 4) : f1;\n  wire        a2 = a1 | (u[2] & (|f1[26:23]));\n  wire [45:0] f3 = u[1] ? (f2 >> 2) : f2;\n  wire        a3 = a2 | (u[1] & (|f2[24:23]));\n  wire [45:0] f4 = u[0] ? (f3 >> 1) : f3;\n  wire        stkp = a3 | (u[0] & f3[23]);\n\n  wire [11:0] Qp = f4[35:24];\n  wire        gp = f4[23];\n\n  // shared incrementer; dual rounding (r = Qp[11] selects realign case)\n  wire [12:0] Qinc = {1'b0, Qp} + 13'd1;\n  wire        r    = Qp[11];\n  wire        rnd0 = gp & (stkp | Qp[0]);\n  wire        rnd1 = Qp[0] & (stkp | gp | Qp[1]);\n  wire [11:0] Qr0  = rnd0 ? Qinc[11:0] : {1'b0, Qp[10:0]};\n  wire [11:0] Qr1  = rnd1 ? Qinc[12:1] : {1'b0, Qp[11:1]};\n  wire [11:0] Qr   = r ? Qr1 : Qr0;\n  wire        carry = Qr[11];\n  wire        qnz  = |Qr;\n\n  // exponent candidates precomputed; overflow from D\n  wire [4:0] D1 = D[4:0] + 5'd1;\n  wire [4:0] D2 = D[4:0] + 5'd2;\n  wire [4:0] D3 = D[4:0] + 5'd3;\n  wire [4:0] expn = carry ? (r ? D3 : D2) : (r ? D2 : D1);\n  wire ovf_hi = ~D[6] & (D[5] | (&D[4:1]));\n  wire ovf_45 = (D == 7'd29);\n  wire ovf_44 = (D == 7'd28);\n  wire ovf = ovf_hi | (ovf_45 & (r | carry)) | (ovf_44 & r & carry);\n\n  wire [4:0] expc = is_sub ? {3'b0, Qr[11:10]} : (ovf ? 5'd31 : expn);\n  wire [4:0] expc_m = expc & {5{qnz}};\n  wire [9:0] fracc = (ovf | carry) ? 10'd0 : Qr[9:0];\n\n  // deep-subnormal bypass: u = 16+ud, ud = 10-esum in 0..8; exp = 0 always\n  wire [3:0] ud = 4'd10 - esum[3:0];\n  wire [16:0] fd0 = {P[21:15], 10'b0};\n  wire [16:0] fd1 = ud[3] ? (fd0 >> 8) : fd0;\n  wire        b1  = ud[3] & (|fd0[17:10]);\n  wire [16:0] fd2 = ud[2] ? (fd1 >> 4) : fd1;\n  wire        b2  = b1 | (ud[2] & (|fd1[13:10]));\n  wire [16:0] fd3 = ud[1] ? (fd2 >> 2) : fd2;\n  wire        b3  = b2 | (ud[1] & (|fd2[11:10]));\n  wire [16:0] fd4 = ud[0] ? (fd3 >> 1) : fd3;\n  wire        stkdeep = b3 | (ud[0] & fd3[10]) | (|P[14:0]);\n  wire [5:0]  Qd  = fd4[16:11];\n  wire        gd  = fd4[10];\n  wire        rndd = gd & (stkdeep | Qd[0]);\n  wire [6:0]  fracd = {1'b0, Qd} + {6'b0, rndd};\n\n  // balanced output mux (deep and special are mutually exclusive)\n  wire isinf = ~nanx & (infx | ovf);\n  wire [15:0] y_special = nanx ? 16'h7E00 : {sy, 5'd31, 10'd0};\n  wire [15:0] y_fin = deep ? {sy, 8'b0, fracd} : {sy, expc_m, fracc};\n  assign y = (nanx | isinf) ? y_special : y_fin;\nendmodule\n", filename='design_v7.v')
+
+[TOOL RESULT]
+[Step 35/60]
+Created file: design_v7.v
+
+[ASSISTANT]
+Verifying v7's shared incrementer trick: Qr1 = Qinc[12:1] is only used when rnd1=1, which requires Qp odd — then (Qp+1)>>1 = (Qp>>1)+1 exactly. Evaluating:
+  -> run_evaluation(filename='design_v7.v')
+
+[TOOL RESULT]
+[Step 36/60]
+=== Evaluation Result ===
+Correctness: PASS
+  Lint: OK
+  Sim:  OK
+  Checks (fails/tot): 0/18874371
+Cost: OK
+  area_delay_product: 102194.01957758251
+  Metrics:
+    area_delay_product: 102194.01957758251
+    delay: 1060.2317
+    area: 96.38838338599243
+    power_probabilistic_fixed_clock: 0.00534
+    target_delay: 500.0
+    worst_slack: -560.23
+  Worst timing path:
+    Startpoint: a[14] (input port clocked by VCLK)
+    Endpoint: y[3] (output port clocked by VCLK)
+    Path Group: VCLK
+    Path Type: max
+    
+      Delay    Time   Description
+    ---------------------------------------------------------
+       0.00    0.00   clock VCLK (rise edge)
+       0.00    0.00   clock network delay (ideal)
+       0.00    0.00 v input external delay
+       0.00    0.00 v a[14] (in)
+      50.21   50.21 ^ _1128_/Y (NOR5xp2_ASAP7_75t_R)
+      43.80   94.01 ^ _1129_/Y (BUFx2_ASAP7_75t_R)
+      21.69  115.70 ^ _1300_/Y (OR3x1_ASAP7_75t_R)
+      35.19  150.89 ^ _1302_/Y (AND4x1_ASAP7_75t_R)
+      18.63  169.52 v _1309_/Y (NOR3xp33_ASAP7_75t_R)
+      27.01  196.53 ^ _1347_/Y (AOI21xp5_ASAP7_75t_R)
+      24.33  220.86 ^ _1349_/Y (XNOR2xp5_ASAP7_75t_R)
+      44.10  264.96 v _1356_/Y (XNOR2x2_ASAP7_75t_R)
+      27.62  292.58 v _1425_/Y (XOR2x1_ASAP7_75t_R)
+      25.35  317.93 v _1426_/Y (XNOR2x1_ASAP7_75t_R)
+      30.35  348.27 v _1427_/Y (XOR2x1_ASAP7_75t_R)
+      30.20  378.47 v _1605_/Y (XOR2x1_ASAP7_75t_R)
+      24.52  402.99 v _1607_/Y (AND2x2_ASAP7_75t_R)
+      41.04  444.04 ^ _1608_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      39.88  483.91 v _1611_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      35.69  519.60 ^ _1618_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      38.17  557.77 v _1622_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      38.10  595.87 ^ _1685_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      46.59  642.46 v _1710_/Y (XNOR2x2_ASAP7_75t_R)
+      28.63  671.09 ^ _1973_/Y (OAI211xp5_ASAP7_75t_R)
+      36.53  707.62 v _1976_/Y (AOI311xp33_ASAP7_75t_R)
+      35.22  742.84 ^ _1977_/Y (NOR4xp75_ASAP7_75t_R)
+      19.92  762.76 v _1984_/Y (NAND2x1_ASAP7_75t_R)
+      48.32  811.09 v _1994_/Y (OR4x1_ASAP7_75t_R)
+      68.40  879.48 ^ _2001_/Y (NOR5xp2_ASAP7_75t_R)
+      49.02  928.50 v _2022_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      29.15  957.65 ^ _2023_/Y (NOR2x1_ASAP7_75t_R)
+      24.07  981.72 v _2043_/Y (NOR3x1_ASAP7_75t_R)
+      31.65 1013.37 v _2044_/Y (BUFx3_ASAP7_75t_R)
+      11.54 1024.90 ^ _2077_/Y (OAI21xp5_ASAP7_75t_R)
+      14.32 1039.22 v _2078_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      21.01 1060.23 v _2079_/Y (BUFx3_ASAP7_75t_R)
+       0.00 1060.23 v y[3] (out)
+            1060.23   data arrival time
+    
+     500.00  500.00   clock VCLK (rise edge)
+       0.00  500.00   clock network delay (ideal)
+       0.00  500.00   clock reconvergence pessimism
+       0.00  500.00   output external delay
+             500.00   data required time
+    ---------------------------------------------------------
+             500.00   data required time
+            -1060.23   data arrival time
+    ---------------------------------------------------------
+            -560.23   slack (VIOLATED)
+
+Best so far: 97944.76485337765 area_delay_product (eval 14)
+
+[ASSISTANT]
+v7 regressed (102194). The 13-bit shared incrementer and extra qnz masking added more than saved. Let me revert to v6 base and apply only the cheap wins (eas via OR, direct-encoded cs/cn constants), plus simplify exponent selection to a single late +1 on the r-muxed candidate.
+  -> create_file(content="// fp_mul_e5f10 -- IEEE binary16 multiplier.\n// Raw significand product; input-parallel shift control; 4-stage main funnel\n// with in-shift sticky; narrow deep-subnormal bypass; parallel dual rounding.\nmodule fp_mul_e5f10 (a, b, y);\n  input  [15:0] a;\n  input  [15:0] b;\n  output [15:0] y;\n\n  wire       sa = a[15], sb = b[15];\n  wire [4:0] ea = a[14:10], eb = b[14:10];\n  wire [9:0] fa = a[9:0],  fb = b[9:0];\n\n  wire eaz = ~|ea, ebz = ~|eb;\n  wire eao = &ea,  ebo = &eb;\n  wire faz = ~|fa, fbz = ~|fb;\n  wire za = eaz & faz, zb = ebz & fbz;\n  wire ia = eao & faz, ib = ebo & fbz;\n  wire nanx = (eao & ~faz) | (ebo & ~fbz) | (ia & zb) | (za & ib);\n  wire infx = ia | ib;\n  wire zeroin = za | zb;\n  wire sy = sa ^ sb;\n  wire subany = eaz | ebz;\n  wire subxor = eaz ^ ebz;\n\n  // leading-zero counts of fractions (parallel logic; don't-care when 0)\n  wire [3:0] lza = { ~|fa[9:2],\n                     ~|fa[9:6] & |fa[5:2],\n                     (~|fa[9:8] & |fa[7:6]) | (~|fa[9:4] & |fa[3:2]),\n                     (~fa[9] & fa[8]) | (~|fa[9:7] & fa[6]) | (~|fa[9:5] & fa[4])\n                       | (~|fa[9:3] & fa[2]) | (~|fa[9:1] & fa[0]) };\n  wire [3:0] lzb = { ~|fb[9:2],\n                     ~|fb[9:6] & |fb[5:2],\n                     (~|fb[9:8] & |fb[7:6]) | (~|fb[9:4] & |fb[3:2]),\n                     (~fb[9] & fb[8]) | (~|fb[9:7] & fb[6]) | (~|fb[9:5] & fb[4])\n                       | (~|fb[9:3] & fb[2]) | (~|fb[9:1] & fb[0]) };\n  wire [3:0] la0 = {4{eaz}} & lza;\n  wire [3:0] lb0 = {4{ebz}} & lzb;\n\n  // D = E0 - 16 = ea + eb + ~la0 + ~lb0 + 82 (mod 128, signed 7-bit)\n  wire [6:0] nla = {3'b0, ~la0};\n  wire [6:0] nlb = {3'b0, ~lb0};\n  wire [6:0] d_s1 = {2'b0, ea} ^ {2'b0, eb} ^ nla;\n  wire [6:0] d_c1 = (({2'b0, ea} & {2'b0, eb}) | ({2'b0, ea} & nla) | ({2'b0, eb} & nla)) << 1;\n  wire [6:0] d_s2 = d_s1 ^ d_c1 ^ nlb;\n  wire [6:0] d_c2 = ((d_s1 & d_c1) | (d_s1 & nlb) | (d_c1 & nlb)) << 1;\n  wire [6:0] d_s3 = d_s2 ^ d_c2 ^ 7'd82;\n  wire [6:0] d_c3 = ((d_s2 & d_c2) | (d_s2 & 7'd82) | (d_c2 & 7'd82)) << 1;\n  wire [6:0] D = d_s3 + d_c3;\n  wire is_sub = D[6];\n\n  wire [5:0] eas = {1'b0, ea | {4'b0, eaz}};  // max(ea,1), no adder\n  wire [5:0] ebs = {1'b0, eb | {4'b0, ebz}};\n  wire [5:0] esum = eas + ebs;                // 2..62\n  wire deep = (esum <= 6'd10);                // result exp always 0\n\n  // u_sub = ~ea + ~eb + cs (mod 32), cs = 28-eaz-ebz\n  wire [4:0] cs = {2'b11, ~subany, subany, subxor};\n  wire [4:0] us_s = ~ea ^ ~eb ^ cs;\n  wire [4:0] us_c = ((~ea & ~eb) | (~ea & cs) | (~eb & cs)) << 1;\n  wire [4:0] u_sub = us_s + us_c;\n\n  // u_norm = ~la0 + ~lb0 + cn (mod 32), cn = 12-eaz-ebz\n  wire [4:0] cn = {2'b01, ~subany, subany, subxor};\n  wire [4:0] un_s = {1'b0, ~la0} ^ {1'b0, ~lb0} ^ cn;\n  wire [4:0] un_c = (({1'b0, ~la0} & {1'b0, ~lb0}) | ({1'b0, ~la0} & cn) | ({1'b0, ~lb0} & cn)) << 1;\n  wire [4:0] u_norm = un_s + un_c;\n\n  wire [3:0] u = is_sub ? u_sub[3:0] : u_norm[3:0];\n\n  // raw significand product\n  wire [10:0] ma = {~eaz, fa};\n  wire [10:0] mb = {~ebz, fb};\n  wire [21:0] P = ma * mb;\n\n  // main funnel: 4 stages (8,4,2,1), sticky accumulated in-shift\n  wire [45:0] f0 = {P, 24'b0};\n  wire [45:0] f1 = u[3] ? (f0 >> 8) : f0;\n  wire        a1 = u[3] & (|f0[30:23]);\n  wire [45:0] f2 = u[2] ? (f1 >> 4) : f1;\n  wire        a2 = a1 | (u[2] & (|f1[26:23]));\n  wire [45:0] f3 = u[1] ? (f2 >> 2) : f2;\n  wire        a3 = a2 | (u[1] & (|f2[24:23]));\n  wire [45:0] f4 = u[0] ? (f3 >> 1) : f3;\n  wire        stkp = a3 | (u[0] & f3[23]);\n\n  wire [11:0] Qp = f4[35:24];\n  wire        gp = f4[23];\n\n  // parallel dual rounding (r = Qp[11] selects realign case at the end)\n  wire        r    = Qp[11];\n  wire        rnd0 = gp & (stkp | Qp[0]);\n  wire        rnd1 = Qp[0] & (stkp | gp | Qp[1]);\n  wire [11:0] Qr0  = {1'b0, Qp[10:0]} + {11'b0, rnd0};\n  wire [11:0] Qr1  = {1'b0, Qp[11:1]} + {11'b0, rnd1};\n  wire [11:0] Qr   = r ? Qr1 : Qr0;\n  wire        carry = Qr[11];\n\n  // exponent: mux by r first, single late +carry\n  wire [4:0] D1 = D[4:0] + 5'd1;\n  wire [4:0] D2 = D[4:0] + 5'd2;\n  wire [4:0] expbase = r ? D2 : D1;\n  wire [4:0] expn = expbase + {4'b0, carry};\n  wire ovf_hi = ~D[6] & (D[5] | (&D[4:1]));\n  wire ovf_45 = (D == 7'd29);\n  wire ovf_44 = (D == 7'd28);\n  wire ovf = ovf_hi | (ovf_45 & (r | carry)) | (ovf_44 & r & carry);\n\n  wire [4:0] expc = is_sub ? {3'b0, Qr[11:10]} : (ovf ? 5'd31 : expn);\n  wire [9:0] fracc = (ovf | carry) ? 10'd0 : Qr[9:0];\n\n  // deep-subnormal bypass: u = 16+ud, ud = 10-esum in 0..8; exp = 0 always\n  wire [3:0] ud = 4'd10 - esum[3:0];\n  wire [16:0] fd0 = {P[21:15], 10'b0};\n  wire [16:0] fd1 = ud[3] ? (fd0 >> 8) : fd0;\n  wire        b1  = ud[3] & (|fd0[17:10]);\n  wire [16:0] fd2 = ud[2] ? (fd1 >> 4) : fd1;\n  wire        b2  = b1 | (ud[2] & (|fd1[13:10]));\n  wire [16:0] fd3 = ud[1] ? (fd2 >> 2) : fd2;\n  wire        b3  = b2 | (ud[1] & (|fd2[11:10]));\n  wire [16:0] fd4 = ud[0] ? (fd3 >> 1) : fd3;\n  wire        stkdeep = b3 | (ud[0] & fd3[10]) | (|P[14:0]);\n  wire [5:0]  Qd  = fd4[16:11];\n  wire        gd  = fd4[10];\n  wire        rndd = gd & (stkdeep | Qd[0]);\n  wire [6:0]  fracd = {1'b0, Qd} + {6'b0, rndd};\n\n  wire isinf = ~nanx & (infx | ovf);\n  assign y = nanx ? 16'h7E00 :\n             isinf ? {sy, 5'd31, 10'd0} :\n             zeroin ? {sy, 15'b0} :\n             deep ? {sy, 8'b0, fracd} : {sy, expc, fracc};\nendmodule\n", filename='design_v8.v')
+
+[TOOL RESULT]
+[Step 37/60]
+Created file: design_v8.v
+
+[ASSISTANT]
+  -> run_evaluation(filename='design_v8.v')
+
+[TOOL RESULT]
+[Step 38/60]
+=== Evaluation Result ===
+Correctness: PASS
+  Lint: OK
+  Sim:  OK
+  Checks (fails/tot): 0/18874371
+Cost: OK
+  area_delay_product: 97387.57030124389
+  Metrics:
+    area_delay_product: 97387.57030124389
+    delay: 1047.6053
+    area: 92.96208247633331
+    power_probabilistic_fixed_clock: 0.00488
+    target_delay: 500.0
+    worst_slack: -547.61
+  Worst timing path:
+    Startpoint: b[1] (input port clocked by VCLK)
+    Endpoint: y[6] (output port clocked by VCLK)
+    Path Group: VCLK
+    Path Type: max
+    
+      Delay    Time   Description
+    ---------------------------------------------------------
+       0.00    0.00   clock VCLK (rise edge)
+       0.00    0.00   clock network delay (ideal)
+       0.00    0.00 v input external delay
+       0.00    0.00 v b[1] (in)
+      14.17   14.17 ^ _1297_/Y (NAND2x1_ASAP7_75t_R)
+      28.36   42.53 ^ _1298_/Y (XOR2xp5_ASAP7_75t_R)
+      42.57   85.10 v _1299_/Y (XNOR2x2_ASAP7_75t_R)
+      26.10  111.20 v _1372_/Y (XOR2x1_ASAP7_75t_R)
+      22.71  133.92 ^ _1373_/Y (XNOR2xp5_ASAP7_75t_R)
+      33.94  167.86 ^ _1374_/Y (XOR2xp5_ASAP7_75t_R)
+      27.39  195.25 ^ _1442_/Y (XNOR2xp5_ASAP7_75t_R)
+      42.89  238.14 v _1443_/Y (XNOR2x2_ASAP7_75t_R)
+      27.09  265.24 v _1444_/Y (XNOR2xp5_ASAP7_75t_R)
+      42.00  307.24 ^ _1445_/Y (XOR2x2_ASAP7_75t_R)
+      22.93  330.17 v _1461_/Y (MAJIxp5_ASAP7_75t_R)
+      43.10  373.27 ^ _1474_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      30.79  404.06 v _1475_/Y (MAJIxp5_ASAP7_75t_R)
+      47.56  451.63 ^ _1483_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      41.78  493.40 v _1485_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      36.99  530.39 ^ _1588_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      42.82  573.21 ^ _1615_/Y (XOR2xp5_ASAP7_75t_R)
+      29.67  602.88 v _1798_/Y (AOI211xp5_ASAP7_75t_R)
+      30.45  633.33 ^ _1816_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      35.13  668.47 v _1825_/Y (A2O1A1Ixp33_ASAP7_75t_R)
+      35.30  703.77 ^ _1826_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      44.69  748.46 v _1827_/Y (OAI211xp5_ASAP7_75t_R)
+      27.88  776.34 ^ _1842_/Y (NOR4xp75_ASAP7_75t_R)
+      76.97  853.31 v _1871_/Y (NAND5xp2_ASAP7_75t_R)
+      47.71  901.02 ^ _1926_/Y (OAI21xp33_ASAP7_75t_R)
+      41.36  942.38 v _1927_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      54.91  997.29 v _1992_/Y (OA211x2_ASAP7_75t_R)
+      33.16 1030.45 v _1994_/Y (OA211x2_ASAP7_75t_R)
+      17.16 1047.61 v _1995_/Y (BUFx6f_ASAP7_75t_R)
+       0.00 1047.61 v y[6] (out)
+            1047.61   data arrival time
+    
+     500.00  500.00   clock VCLK (rise edge)
+       0.00  500.00   clock network delay (ideal)
+       0.00  500.00   clock reconvergence pessimism
+       0.00  500.00   output external delay
+             500.00   data required time
+    ---------------------------------------------------------
+             500.00   data required time
+            -1047.61   data arrival time
+    ---------------------------------------------------------
+            -547.61   slack (VIOLATED)
+
+Best so far: 97387.57030124389 area_delay_product (eval 16)
+
+[ASSISTANT]
+v8: **97388**. Key insight for v9: the overflow case already produces {sy,31,0} through expc/fracc, so `ovf` doesn't need to be in the late output-mux select — only early signals (nanx, infx, deep) select. And zeroin only needs to mask expc (P=0 ⟹ frac=0 naturally), with an *early* signal. Also carry⟹Qr[9:0]=0, simplifying fracc.
+  -> create_file(content="// fp_mul_e5f10 -- IEEE binary16 multiplier.\n// Raw significand product; input-parallel shift control; 4-stage main funnel\n// with in-shift sticky; narrow deep-subnormal bypass; early output selects.\nmodule fp_mul_e5f10 (a, b, y);\n  input  [15:0] a;\n  input  [15:0] b;\n  output [15:0] y;\n\n  wire       sa = a[15], sb = b[15];\n  wire [4:0] ea = a[14:10], eb = b[14:10];\n  wire [9:0] fa = a[9:0],  fb = b[9:0];\n\n  wire eaz = ~|ea, ebz = ~|eb;\n  wire eao = &ea,  ebo = &eb;\n  wire faz = ~|fa, fbz = ~|fb;\n  wire za = eaz & faz, zb = ebz & fbz;\n  wire ia = eao & faz, ib = ebo & fbz;\n  wire nanx = (eao & ~faz) | (ebo & ~fbz) | (ia & zb) | (za & ib);\n  wire infx = ia | ib;\n  wire zeroin = za | zb;\n  wire sy = sa ^ sb;\n  wire subany = eaz | ebz;\n  wire subxor = eaz ^ ebz;\n\n  // leading-zero counts of fractions (parallel logic; don't-care when 0)\n  wire [3:0] lza = { ~|fa[9:2],\n                     ~|fa[9:6] & |fa[5:2],\n                     (~|fa[9:8] & |fa[7:6]) | (~|fa[9:4] & |fa[3:2]),\n                     (~fa[9] & fa[8]) | (~|fa[9:7] & fa[6]) | (~|fa[9:5] & fa[4])\n                       | (~|fa[9:3] & fa[2]) | (~|fa[9:1] & fa[0]) };\n  wire [3:0] lzb = { ~|fb[9:2],\n                     ~|fb[9:6] & |fb[5:2],\n                     (~|fb[9:8] & |fb[7:6]) | (~|fb[9:4] & |fb[3:2]),\n                     (~fb[9] & fb[8]) | (~|fb[9:7] & fb[6]) | (~|fb[9:5] & fb[4])\n                       | (~|fb[9:3] & fb[2]) | (~|fb[9:1] & fb[0]) };\n  wire [3:0] la0 = {4{eaz}} & lza;\n  wire [3:0] lb0 = {4{ebz}} & lzb;\n\n  // D = E0 - 16 = ea + eb + ~la0 + ~lb0 + 82 (mod 128, signed 7-bit)\n  wire [6:0] nla = {3'b0, ~la0};\n  wire [6:0] nlb = {3'b0, ~lb0};\n  wire [6:0] d_s1 = {2'b0, ea} ^ {2'b0, eb} ^ nla;\n  wire [6:0] d_c1 = (({2'b0, ea} & {2'b0, eb}) | ({2'b0, ea} & nla) | ({2'b0, eb} & nla)) << 1;\n  wire [6:0] d_s2 = d_s1 ^ d_c1 ^ nlb;\n  wire [6:0] d_c2 = ((d_s1 & d_c1) | (d_s1 & nlb) | (d_c1 & nlb)) << 1;\n  wire [6:0] d_s3 = d_s2 ^ d_c2 ^ 7'd82;\n  wire [6:0] d_c3 = ((d_s2 & d_c2) | (d_s2 & 7'd82) | (d_c2 & 7'd82)) << 1;\n  wire [6:0] D = d_s3 + d_c3;\n  wire is_sub = D[6];\n\n  wire [5:0] eas = {1'b0, ea | {4'b0, eaz}};  // max(ea,1), no adder\n  wire [5:0] ebs = {1'b0, eb | {4'b0, ebz}};\n  wire [5:0] esum = eas + ebs;                // 2..62\n  wire deep = (esum <= 6'd10);                // result exp always 0\n\n  // u_sub = ~ea + ~eb + cs (mod 32), cs = 28-eaz-ebz\n  wire [4:0] cs = {2'b11, ~subany, subany, subxor};\n  wire [4:0] us_s = ~ea ^ ~eb ^ cs;\n  wire [4:0] us_c = ((~ea & ~eb) | (~ea & cs) | (~eb & cs)) << 1;\n  wire [4:0] u_sub = us_s + us_c;\n\n  // u_norm = ~la0 + ~lb0 + cn (mod 32), cn = 12-eaz-ebz\n  wire [4:0] cn = {2'b01, ~subany, subany, subxor};\n  wire [4:0] un_s = {1'b0, ~la0} ^ {1'b0, ~lb0} ^ cn;\n  wire [4:0] un_c = (({1'b0, ~la0} & {1'b0, ~lb0}) | ({1'b0, ~la0} & cn) | ({1'b0, ~lb0} & cn)) << 1;\n  wire [4:0] u_norm = un_s + un_c;\n\n  wire [3:0] u = is_sub ? u_sub[3:0] : u_norm[3:0];\n\n  // raw significand product\n  wire [10:0] ma = {~eaz, fa};\n  wire [10:0] mb = {~ebz, fb};\n  wire [21:0] P = ma * mb;\n\n  // main funnel: 4 stages (8,4,2,1), sticky accumulated in-shift\n  wire [45:0] f0 = {P, 24'b0};\n  wire [45:0] f1 = u[3] ? (f0 >> 8) : f0;\n  wire        a1 = u[3] & (|f0[30:23]);\n  wire [45:0] f2 = u[2] ? (f1 >> 4) : f1;\n  wire        a2 = a1 | (u[2] & (|f1[26:23]));\n  wire [45:0] f3 = u[1] ? (f2 >> 2) : f2;\n  wire        a3 = a2 | (u[1] & (|f2[24:23]));\n  wire [45:0] f4 = u[0] ? (f3 >> 1) : f3;\n  wire        stkp = a3 | (u[0] & f3[23]);\n\n  wire [11:0] Qp = f4[35:24];\n  wire        gp = f4[23];\n\n  // parallel dual rounding (r = Qp[11] selects realign case at the end)\n  wire        r    = Qp[11];\n  wire        rnd0 = gp & (stkp | Qp[0]);\n  wire        rnd1 = Qp[0] & (stkp | gp | Qp[1]);\n  wire [11:0] Qr0  = {1'b0, Qp[10:0]} + {11'b0, rnd0};\n  wire [11:0] Qr1  = {1'b0, Qp[11:1]} + {11'b0, rnd1};\n  wire [11:0] Qr   = r ? Qr1 : Qr0;\n  wire        carry = Qr[11];\n\n  // exponent: mux by r first, single late +carry\n  wire [4:0] D1 = D[4:0] + 5'd1;\n  wire [4:0] D2 = D[4:0] + 5'd2;\n  wire [4:0] expbase = r ? D2 : D1;\n  wire [4:0] expn = expbase + {4'b0, carry};\n  wire ovf_hi = ~D[6] & (D[5] | (&D[4:1]));\n  wire ovf_45 = (D == 7'd29);\n  wire ovf_44 = (D == 7'd28);\n  wire ovf = ovf_hi | (ovf_45 & (r | carry)) | (ovf_44 & r & carry);\n\n  wire [4:0] expc = is_sub ? {3'b0, Qr[11:10]} : (ovf ? 5'd31 : expn);\n  wire [4:0] expc_m = expc & {5{~zeroin}};\n  wire [9:0] fracc = ovf ? 10'd0 : Qr[9:0];   // carry => Qr[9:0]==0 anyway\n\n  // deep-subnormal bypass: u = 16+ud, ud = 10-esum in 0..8; exp = 0 always\n  wire [3:0] ud = 4'd10 - esum[3:0];\n  wire [16:0] fd0 = {P[21:15], 10'b0};\n  wire [16:0] fd1 = ud[3] ? (fd0 >> 8) : fd0;\n  wire        b1  = ud[3] & (|fd0[17:10]);\n  wire [16:0] fd2 = ud[2] ? (fd1 >> 4) : fd1;\n  wire        b2  = b1 | (ud[2] & (|fd1[13:10]));\n  wire [16:0] fd3 = ud[1] ? (fd2 >> 2) : fd2;\n  wire        b3  = b2 | (ud[1] & (|fd2[11:10]));\n  wire [16:0] fd4 = ud[0] ? (fd3 >> 1) : fd3;\n  wire        stkdeep = b3 | (ud[0] & fd3[10]) | (|P[14:0]);\n  wire [5:0]  Qd  = fd4[16:11];\n  wire        gd  = fd4[10];\n  wire        rndd = gd & (stkdeep | Qd[0]);\n  wire [6:0]  fracd = {1'b0, Qd} + {6'b0, rndd};\n\n  // output: all mux selects are early signals (ovf handled inside expc/fracc)\n  assign y = nanx ? 16'h7E00 :\n             infx ? {sy, 5'd31, 10'd0} :\n             deep ? {sy, 8'b0, fracd} : {sy, expc_m, fracc};\nendmodule\n", filename='design_v9.v')
+
+[TOOL RESULT]
+[Step 39/60]
+Created file: design_v9.v
+
+[ASSISTANT]
+  -> run_evaluation(filename='design_v9.v')
+
+[TOOL RESULT]
+[Step 40/60]
+=== Evaluation Result ===
+Correctness: PASS
+  Lint: OK
+  Sim:  OK
+  Checks (fails/tot): 0/18874371
+Cost: OK
+  area_delay_product: 94859.59764124473
+  Metrics:
+    area_delay_product: 94859.59764124473
+    delay: 1024.7512
+    area: 92.56841820848294
+    power_probabilistic_fixed_clock: 0.0052
+    target_delay: 500.0
+    worst_slack: -524.75
+  Worst timing path:
+    Startpoint: a[14] (input port clocked by VCLK)
+    Endpoint: y[6] (output port clocked by VCLK)
+    Path Group: VCLK
+    Path Type: max
+    
+      Delay    Time   Description
+    ---------------------------------------------------------
+       0.00    0.00   clock VCLK (rise edge)
+       0.00    0.00   clock network delay (ideal)
+       0.00    0.00 v input external delay
+       0.00    0.00 v a[14] (in)
+      43.85   43.85 ^ _1090_/Y (NOR5xp2_ASAP7_75t_R)
+      37.35   81.21 ^ _1091_/Y (BUFx3_ASAP7_75t_R)
+      14.79   96.00 v _1149_/Y (OAI21x1_ASAP7_75t_R)
+      33.32  129.31 v _1155_/Y (AO22x1_ASAP7_75t_R)
+      25.63  154.94 v _1157_/Y (AO21x1_ASAP7_75t_R)
+      20.11  175.05 ^ _1163_/Y (NAND3x1_ASAP7_75t_R)
+      22.44  197.49 v _1178_/Y (NAND3xp33_ASAP7_75t_R)
+      23.96  221.45 ^ _1180_/Y (NAND2xp5_ASAP7_75t_R)
+      42.28  263.73 v _1348_/Y (XNOR2x2_ASAP7_75t_R)
+      27.69  291.42 v _1349_/Y (XNOR2xp5_ASAP7_75t_R)
+      27.73  319.16 v _1355_/Y (XNOR2x1_ASAP7_75t_R)
+      29.51  348.66 v _1356_/Y (XOR2x1_ASAP7_75t_R)
+      32.35  381.01 v _1394_/Y (XNOR2xp5_ASAP7_75t_R)
+      34.73  415.74 ^ _1483_/Y (MAJIxp5_ASAP7_75t_R)
+      38.44  454.18 v _1492_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      42.05  496.24 ^ _1524_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      34.47  530.71 v _1709_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      46.68  577.39 ^ _1729_/Y (XOR2x2_ASAP7_75t_R)
+      22.46  599.85 v _1770_/Y (AOI211xp5_ASAP7_75t_R)
+      31.51  631.36 v _1784_/Y (OA31x2_ASAP7_75t_R)
+      30.27  661.63 ^ _1791_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      42.35  703.98 v _1792_/Y (A2O1A1Ixp33_ASAP7_75t_R)
+      33.53  737.51 ^ _1793_/Y (AOI211x1_ASAP7_75t_R)
+      45.08  782.59 ^ _1805_/Y (AND4x1_ASAP7_75t_R)
+      60.35  842.95 v _1817_/Y (NAND5xp2_ASAP7_75t_R)
+      36.07  879.02 ^ _1825_/Y (OAI31xp33_ASAP7_75t_R)
+      59.55  938.56 v _1839_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      42.20  980.76 ^ _1958_/Y (NOR2x1_ASAP7_75t_R)
+      22.51 1003.28 v _1966_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      21.48 1024.75 v _1967_/Y (BUFx3_ASAP7_75t_R)
+       0.00 1024.75 v y[6] (out)
+            1024.75   data arrival time
+    
+     500.00  500.00   clock VCLK (rise edge)
+       0.00  500.00   clock network delay (ideal)
+       0.00  500.00   clock reconvergence pessimism
+       0.00  500.00   output external delay
+             500.00   data required time
+    ---------------------------------------------------------
+             500.00   data required time
+            -1024.75   data arrival time
+    ---------------------------------------------------------
+            -524.75   slack (VIOLATED)
+
+Best so far: 94859.59764124473 area_delay_product (eval 17)
+
+[ASSISTANT]
+v9: **94860**. Two parallel moves: (1) test a looser synthesis target on v9 (abc is failing 500ps anyway; a reachable target may shrink area), and (2) build v10 replacing the `*` operator with an explicit Booth radix-4 CSA tree + Kogge-Stone final adder to cut multiplier depth.
+  -> run_evaluation(filename='design_v9.v', target_delay=1200)
+
+[TOOL RESULT]
+[Step 41/60]
+=== Evaluation Result ===
+Correctness: PASS
+  Lint: OK
+  Sim:  OK
+  Checks (fails/tot): 0/18874371
+Cost: OK
+  area_delay_product: 101484.10002039158
+  Metrics:
+    area_delay_product: 101484.10002039158
+    delay: 1120.4927
+    area: 90.57096045372859
+    power_probabilistic_fixed_clock: 0.0021
+    target_delay: 1200
+    worst_slack: 79.51
+  Worst timing path:
+    Startpoint: a[14] (input port clocked by VCLK)
+    Endpoint: y[6] (output port clocked by VCLK)
+    Path Group: VCLK
+    Path Type: max
+    
+      Delay    Time   Description
+    ---------------------------------------------------------
+       0.00    0.00   clock VCLK (rise edge)
+       0.00    0.00   clock network delay (ideal)
+       0.00    0.00 v input external delay
+       0.00    0.00 v a[14] (in)
+      37.80   37.80 ^ _1090_/Y (NOR5xp2_ASAP7_75t_R)
+      53.84   91.64 ^ _1091_/Y (HB1xp67_ASAP7_75t_R)
+      27.47  119.11 v _1149_/Y (OAI21xp33_ASAP7_75t_R)
+      27.60  146.71 ^ _1150_/Y (NAND4xp25_ASAP7_75t_R)
+      27.41  174.11 v _1209_/Y (NAND2xp33_ASAP7_75t_R)
+      27.39  201.51 v _1213_/Y (XOR2xp5_ASAP7_75t_R)
+      34.81  236.31 v _1214_/Y (XNOR2xp5_ASAP7_75t_R)
+      27.95  264.26 v _1215_/Y (XOR2xp5_ASAP7_75t_R)
+      34.26  298.53 v _1216_/Y (XNOR2xp5_ASAP7_75t_R)
+      27.94  326.46 v _1361_/Y (XOR2xp5_ASAP7_75t_R)
+      34.21  360.68 v _1362_/Y (XNOR2xp5_ASAP7_75t_R)
+      27.91  388.59 v _1363_/Y (XOR2xp5_ASAP7_75t_R)
+      29.78  418.37 v _1364_/Y (XNOR2xp5_ASAP7_75t_R)
+      29.00  447.37 v _1365_/Y (XOR2xp5_ASAP7_75t_R)
+      44.50  491.87 ^ _1492_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      39.34  531.21 v _1524_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      45.15  576.35 ^ _1709_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      46.24  622.60 ^ _1729_/Y (XOR2xp5_ASAP7_75t_R)
+      29.54  652.14 v _1770_/Y (AOI211xp5_ASAP7_75t_R)
+      32.38  684.52 v _1784_/Y (OA31x2_ASAP7_75t_R)
+      42.23  726.75 ^ _1791_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      43.95  770.71 v _1792_/Y (A2O1A1Ixp33_ASAP7_75t_R)
+      44.65  815.35 ^ _1793_/Y (AOI211xp5_ASAP7_75t_R)
+      49.31  864.66 ^ _1805_/Y (AND4x1_ASAP7_75t_R)
+      53.93  918.59 v _1817_/Y (NAND5xp2_ASAP7_75t_R)
+      34.92  953.52 ^ _1825_/Y (OAI31xp33_ASAP7_75t_R)
+      49.44 1002.96 v _1839_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      70.68 1073.63 ^ _1958_/Y (NOR2xp33_ASAP7_75t_R)
+      24.67 1098.30 v _1966_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      22.19 1120.49 v _1967_/Y (HB1xp67_ASAP7_75t_R)
+       0.00 1120.49 v y[6] (out)
+            1120.49   data arrival time
+    
+    1200.00 1200.00   clock VCLK (rise edge)
+       0.00 1200.00   clock network delay (ideal)
+       0.00 1200.00   clock reconvergence pessimism
+       0.00 1200.00   output external delay
+            1200.00   data required time
+    ---------------------------------------------------------
+            1200.00   data required time
+            -1120.49   data arrival time
+    ---------------------------------------------------------
+              79.51   slack (MET)
+
+Best so far: 94859.59764124473 area_delay_product (eval 17)
+
+[ASSISTANT]
+target_delay=1200 is worse (101484). Sticking with 500. Now v10: explicit Booth radix-4 partial products + Wallace CSA tree + 22-bit Kogge-Stone final adder, replacing the `*` operator (which Yosys maps to a slow ripple-ish structure ~500ps). Everything else stays as v9.
+  -> create_file(content="// fp_mul_e5f10 -- IEEE binary16 multiplier.\n// Booth radix-4 partial products + Wallace CSA tree + Kogge-Stone final add.\nmodule fp_mul_e5f10 (a, b, y);\n  input  [15:0] a;\n  input  [15:0] b;\n  output [15:0] y;\n\n  wire       sa = a[15], sb = b[15];\n  wire [4:0] ea = a[14:10], eb = b[14:10];\n  wire [9:0] fa = a[9:0],  fb = b[9:0];\n\n  wire eaz = ~|ea, ebz = ~|eb;\n  wire eao = &ea,  ebo = &eb;\n  wire faz = ~|fa, fbz = ~|fb;\n  wire za = eaz & faz, zb = ebz & fbz;\n  wire ia = eao & faz, ib = ebo & fbz;\n  wire nanx = (eao & ~faz) | (ebo & ~fbz) | (ia & zb) | (za & ib);\n  wire infx = ia | ib;\n  wire zeroin = za | zb;\n  wire sy = sa ^ sb;\n  wire subany = eaz | ebz;\n  wire subxor = eaz ^ ebz;\n\n  wire [3:0] lza = { ~|fa[9:2],\n                     ~|fa[9:6] & |fa[5:2],\n                     (~|fa[9:8] & |fa[7:6]) | (~|fa[9:4] & |fa[3:2]),\n                     (~fa[9] & fa[8]) | (~|fa[9:7] & fa[6]) | (~|fa[9:5] & fa[4])\n                       | (~|fa[9:3] & fa[2]) | (~|fa[9:1] & fa[0]) };\n  wire [3:0] lzb = { ~|fb[9:2],\n                     ~|fb[9:6] & |fb[5:2],\n                     (~|fb[9:8] & |fb[7:6]) | (~|fb[9:4] & |fb[3:2]),\n                     (~fb[9] & fb[8]) | (~|fb[9:7] & fb[6]) | (~|fb[9:5] & fb[4])\n                       | (~|fb[9:3] & fb[2]) | (~|fb[9:1] & fb[0]) };\n  wire [3:0] la0 = {4{eaz}} & lza;\n  wire [3:0] lb0 = {4{ebz}} & lzb;\n\n  wire [6:0] nla = {3'b0, ~la0};\n  wire [6:0] nlb = {3'b0, ~lb0};\n  wire [6:0] d_s1 = {2'b0, ea} ^ {2'b0, eb} ^ nla;\n  wire [6:0] d_c1 = (({2'b0, ea} & {2'b0, eb}) | ({2'b0, ea} & nla) | ({2'b0, eb} & nla)) << 1;\n  wire [6:0] d_s2 = d_s1 ^ d_c1 ^ nlb;\n  wire [6:0] d_c2 = ((d_s1 & d_c1) | (d_s1 & nlb) | (d_c1 & nlb)) << 1;\n  wire [6:0] d_s3 = d_s2 ^ d_c2 ^ 7'd82;\n  wire [6:0] d_c3 = ((d_s2 & d_c2) | (d_s2 & 7'd82) | (d_c2 & 7'd82)) << 1;\n  wire [6:0] D = d_s3 + d_c3;\n  wire is_sub = D[6];\n\n  wire [5:0] eas = {1'b0, ea | {4'b0, eaz}};\n  wire [5:0] ebs = {1'b0, eb | {4'b0, ebz}};\n  wire [5:0] esum = eas + ebs;\n  wire deep = (esum <= 6'd10);\n\n  wire [4:0] cs = {2'b11, ~subany, subany, subxor};\n  wire [4:0] us_s = ~ea ^ ~eb ^ cs;\n  wire [4:0] us_c = ((~ea & ~eb) | (~ea & cs) | (~eb & cs)) << 1;\n  wire [4:0] u_sub = us_s + us_c;\n\n  wire [4:0] cn = {2'b01, ~subany, subany, subxor};\n  wire [4:0] un_s = {1'b0, ~la0} ^ {1'b0, ~lb0} ^ cn;\n  wire [4:0] un_c = (({1'b0, ~la0} & {1'b0, ~lb0}) | ({1'b0, ~la0} & cn) | ({1'b0, ~lb0} & cn)) << 1;\n  wire [4:0] u_norm = un_s + un_c;\n\n  wire [3:0] u = is_sub ? u_sub[3:0] : u_norm[3:0];\n\n  // ---------------- Booth radix-4 multiplier ----------------\n  wire [10:0] ma = {~eaz, fa};   // multiplicand M\n  wire [10:0] mb = {~ebz, fb};   // multiplier B\n  wire [12:0] bx = {1'b0, mb, 1'b0};\n\n  wire [11:0] pp0, pp1, pp2, pp3, pp4, pp5;\n  wire [5:0]  ng;\n  genvar i;\n  generate\n    for (i = 0; i < 6; i = i + 1) begin : g_pp\n      wire x0 = bx[2*i], x1 = bx[2*i+1], x2 = bx[2*i+2];\n      wire one = x0 ^ x1;\n      wire two = x2 & ~x1 & ~x0;\n      wire ngl = x2 & ~(x0 & x1);\n      assign ng[i] = ngl;\n      assign pp0[i] = 1'b0; // placeholder, overridden below\n    end\n  endgenerate\n  // explicit partial products (12-bit magnitude + sign)\n  wire [11:0] mag [0:5];\n  generate\n    for (i = 0; i < 6; i = i + 1) begin : g_mag\n      wire x0 = bx[2*i], x1 = bx[2*i+1], x2 = bx[2*i+2];\n      wire one = x0 ^ x1;\n      wire two = (x2 & ~x1 & ~x0) | (~x2 & x1 & x0);\n      assign mag[i] = ({12{one}} & {1'b0, ma}) | ({12{two}} & {ma, 1'b0});\n    end\n  endgenerate\n  // sign-extend each pp to 23 bits: pp_i = (mag ^ ng) << 2i + ng << 2i\n  wire [22:0] ppv [0:5];\n  generate\n    for (i = 0; i < 6; i = i + 1) begin : g_ppv\n      assign ppv[i] = ({11'b0, mag[i]} ^ {23{ng[i]}}) << (2*i);\n    end\n  endgenerate\n  // neg correction bits: sum ng[i] << 2i\n  wire [22:0] corr = {17'b0, ng[5]} << 10 | {19'b0, ng[4]} << 8 |\n                     {21'b0, ng[3]} << 6 | {23{1'b0}}; // built explicitly below\n\n  // CSA tree: 6 rows + corr -> 2 rows\n  function automatic [45:0] csa(input [22:0] x, input [22:0] y, input [22:0] z);\n    csa = {(({x & y) | ({x ^ y} & z)) << 1), (x ^ y ^ z)}; // not used\n  endfunction\n\n  // level 1: (pp0,pp1,pp2) -> s1,c1 ; (pp3,pp4,pp5) -> s2,c2\n  wire [22:0] s1 = ppv[0] ^ ppv[1] ^ ppv[2];\n  wire [22:0] c1 = ((ppv[0] & ppv[1]) | (ppv[0] & ppv[2]) | (ppv[1] & ppv[2])) << 1;\n  wire [22:0] s2 = ppv[3] ^ ppv[4] ^ ppv[5];\n  wire [22:0] c2 = ((ppv[3] & ppv[4]) | (ppv[3] & ppv[5]) | (ppv[4] & ppv[5])) << 1;\n  // correction vector: ng[i] at bit 2i\n  wire [22:0] cv = {12'b0, ng[5], 1'b0, ng[4], 1'b0, ng[3], 1'b0, ng[2], 1'b0, ng[1], 1'b0, ng[0]};\n  // level 2: (s1,c1,s2) -> s3,c3 ; then (s3,c3,c2) -> s4,c4 ; then (s4,c4,cv) -> s5,c5\n  wire [22:0] s3 = s1 ^ c1 ^ s2;\n  wire [22:0] c3 = ((s1 & c1) | (s1 & s2) | (c1 & s2)) << 1;\n  wire [22:0] s4 = s3 ^ c3 ^ c2;\n  wire [22:0] c4 = ((s3 & c3) | (s3 & c2) | (c3 & c2)) << 1;\n  wire [22:0] s5 = s4 ^ c4 ^ cv;\n  wire [22:0] c5 = ((s4 & c4) | (s4 & cv) | (c4 & cv)) << 1;\n\n  // Kogge-Stone 22-bit final adder\n  wire [21:0] A22 = s5[21:0];\n  wire [21:0] B22 = c5[21:0];\n  wire [21:0] g0 = A22 & B22;\n  wire [21:0] p0 = A22 ^ B22;\n  wire [21:0] g1 = g0 | (p0 & {g0[20:0], 1'b0});\n  wire [21:0] p1 = p0 & {p0[20:0], 1'b0};\n  wire [21:0] g2 = g1 | (p1 & {g1[19:0], 2'b0});\n  wire [21:0] p2 = p1 & {p1[19:0], 2'b0};\n  wire [21:0] g3 = g2 | (p2 & {g2[17:0], 4'b0});\n  wire [21:0] p3 = p2 & {p2[17:0], 4'b0};\n  wire [21:0] g4 = g3 | (p3 & {g3[13:0], 8'b0});\n  wire [21:0] p4 = p3 & {p3[13:0], 8'b0};\n  wire [21:0] g5 = g4 | (p4 & {g4[5:0], 16'b0});\n  wire [21:0] P = p0 ^ {g5[20:0], 1'b0};\n  // ----------------------------------------------------------\n\n  wire [45:0] f0 = {P, 24'b0};\n  wire [45:0] f1 = u[3] ? (f0 >> 8) : f0;\n  wire        a1 = u[3] & (|f0[30:23]);\n  wire [45:0] f2 = u[2] ? (f1 >> 4) : f1;\n  wire        a2 = a1 | (u[2] & (|f1[26:23]));\n  wire [45:0] f3 = u[1] ? (f2 >> 2) : f2;\n  wire        a3 = a2 | (u[1] & (|f2[24:23]));\n  wire [45:0] f4 = u[0] ? (f3 >> 1) : f3;\n  wire        stkp = a3 | (u[0] & f3[23]);\n\n  wire [11:0] Qp = f4[35:24];\n  wire        gp = f4[23];\n\n  wire        r    = Qp[11];\n  wire        rnd0 = gp & (stkp | Qp[0]);\n  wire        rnd1 = Qp[0] & (stkp | gp | Qp[1]);\n  wire [11:0] Qr0  = {1'b0, Qp[10:0]} + {11'b0, rnd0};\n  wire [11:0] Qr1  = {1'b0, Qp[11:1]} + {11'b0, rnd1};\n  wire [11:0] Qr   = r ? Qr1 : Qr0;\n  wire        carry = Qr[11];\n\n  wire [4:0] D1 = D[4:0] + 5'd1;\n  wire [4:0] D2 = D[4:0] + 5'd2;\n  wire [4:0] expbase = r ? D2 : D1;\n  wire [4:0] expn = expbase + {4'b0, carry};\n  wire ovf_hi = ~D[6] & (D[5] | (&D[4:1]));\n  wire ovf_45 = (D == 7'd29);\n  wire ovf_44 = (D == 7'd28);\n  wire ovf = ovf_hi | (ovf_45 & (r | carry)) | (ovf_44 & r & carry);\n\n  wire [4:0] expc = is_sub ? {3'b0, Qr[11:10]} : (ovf ? 5'd31 : expn);\n  wire [4:0] expc_m = expc & {5{~zeroin}};\n  wire [9:0] fracc = ovf ? 10'd0 : Qr[9:0];\n\n  wire [3:0] ud = 4'd10 - esum[3:0];\n  wire [16:0] fd0 = {P[21:15], 10'b0};\n  wire [16:0] fd1 = ud[3] ? (fd0 >> 8) : fd0;\n  wire        b1  = ud[3] & (|fd0[17:10]);\n  wire [16:0] fd2 = ud[2] ? (fd1 >> 4) : fd1;\n  wire        b2  = b1 | (ud[2] & (|fd1[13:10]));\n  wire [16:0] fd3 = ud[1] ? (fd2 >> 2) : fd2;\n  wire        b3  = b2 | (ud[1] & (|fd2[11:10]));\n  wire [16:0] fd4 = ud[0] ? (fd3 >> 1) : fd3;\n  wire        stkdeep = b3 | (ud[0] & fd3[10]) | (|P[14:0]);\n  wire [5:0]  Qd  = fd4[16:11];\n  wire        gd  = fd4[10];\n  wire        rndd = gd & (stkdeep | Qd[0]);\n  wire [6:0]  fracd = {1'b0, Qd} + {6'b0, rndd};\n\n  assign y = nanx ? 16'h7E00 :\n             infx ? {sy, 5'd31, 10'd0} :\n             deep ? {sy, 8'b0, fracd} : {sy, expc_m, fracc};\nendmodule\n", filename='design_v10.v')
+
+[TOOL RESULT]
+[Step 42/60]
+Created file: design_v10.v
+
+[ASSISTANT]
+Cleaning up leftover junk (invalid placeholder block, unused csa function, malformed corr) and fixing cv width (22 bits):
+  -> edit_file(filename='design_v10.v', new_string="  wire [5:0]  ng;\n  wire [11:0] mag [0:5];\n  genvar i;\n  generate\n    for (i = 0; i < 6; i = i + 1) begin : g_mag\n      wire x0 = bx[2*i], x1 = bx[2*i+1], x2 = bx[2*i+2];\n      wire one = x0 ^ x1;\n      wire two = (x2 & ~x1 & ~x0) | (~x2 & x1 & x0);\n      assign ng[i] = x2 & ~(x0 & x1);\n      assign mag[i] = ({12{one}} & {1'b0, ma}) | ({12{two}} & {ma, 1'b0});\n    end\n  endgenerate\n  // sign-extend each pp to 23 bits: pp_i = (mag ^ ng) << 2i\n  wire [22:0] ppv [0:5];\n  generate\n    for (i = 0; i < 6; i = i + 1) begin : g_ppv\n      assign ppv[i] = ({11'b0, mag[i]} ^ {23{ng[i]}}) << (2*i);\n    end\n  endgenerate", old_string="  wire [11:0] pp0, pp1, pp2, pp3, pp4, pp5;\n  wire [5:0]  ng;\n  genvar i;\n  generate\n    for (i = 0; i < 6; i = i + 1) begin : g_pp\n      wire x0 = bx[2*i], x1 = bx[2*i+1], x2 = bx[2*i+2];\n      wire one = x0 ^ x1;\n      wire two = x2 & ~x1 & ~x0;\n      wire ngl = x2 & ~(x0 & x1);\n      assign ng[i] = ngl;\n      assign pp0[i] = 1'b0; // placeholder, overridden below\n    end\n  endgenerate\n  // explicit partial products (12-bit magnitude + sign)\n  wire [11:0] mag [0:5];\n  generate\n    for (i = 0; i < 6; i = i + 1) begin : g_mag\n      wire x0 = bx[2*i], x1 = bx[2*i+1], x2 = bx[2*i+2];\n      wire one = x0 ^ x1;\n      wire two = (x2 & ~x1 & ~x0) | (~x2 & x1 & x0);\n      assign mag[i] = ({12{one}} & {1'b0, ma}) | ({12{two}} & {ma, 1'b0});\n    end\n  endgenerate\n  // sign-extend each pp to 23 bits: pp_i = (mag ^ ng) << 2i + ng << 2i\n  wire [22:0] ppv [0:5];\n  generate\n    for (i = 0; i < 6; i = i + 1) begin : g_ppv\n      assign ppv[i] = ({11'b0, mag[i]} ^ {23{ng[i]}}) << (2*i);\n    end\n  endgenerate\n  // neg correction bits: sum ng[i] << 2i\n  wire [22:0] corr = {17'b0, ng[5]} << 10 | {19'b0, ng[4]} << 8 |\n                     {21'b0, ng[3]} << 6 | {23{1'b0}}; // built explicitly below\n\n  // CSA tree: 6 rows + corr -> 2 rows\n  function automatic [45:0] csa(input [22:0] x, input [22:0] y, input [22:0] z);\n    csa = {(({x & y) | ({x ^ y} & z)) << 1), (x ^ y ^ z)}; // not used\n  endfunction")
+  -> edit_file(filename='design_v10.v', new_string="  // correction vector: ng[i] at bit 2i (disjoint bits)\n  wire [22:0] cv = {11'b0, ng[5], 1'b0, ng[4], 1'b0, ng[3], 1'b0, ng[2], 1'b0, ng[1], 1'b0, ng[0]};", old_string="  // correction vector: ng[i] at bit 2i\n  wire [22:0] cv = {12'b0, ng[5], 1'b0, ng[4], 1'b0, ng[3], 1'b0, ng[2], 1'b0, ng[1], 1'b0, ng[0]};")
+
+[TOOL RESULT]
+[Step 43/60]
+Edited file: design_v10.v
+
+[TOOL RESULT]
+[Step 43/60]
+Edited file: design_v10.v
+
+[ASSISTANT]
+Booth math verified (digits −2..2, sign via ~mag+ng, mod-2²³ arithmetic safe since product <2²²). Evaluating v10:
+  -> run_evaluation(filename='design_v10.v')
+
+[TOOL RESULT]
+[Step 44/60]
+=== Evaluation Result ===
+Correctness: PASS
+  Lint: OK
+  Sim:  OK
+  Checks (fails/tot): 0/18874371
+Cost: OK
+  area_delay_product: 96343.19934379715
+  Metrics:
+    area_delay_product: 96343.19934379715
+    delay: 935.6983
+    area: 102.96395680509107
+    power_probabilistic_fixed_clock: 0.00815
+    target_delay: 500.0
+    worst_slack: -435.7
+  Worst timing path:
+    Startpoint: a[14] (input port clocked by VCLK)
+    Endpoint: y[6] (output port clocked by VCLK)
+    Path Group: VCLK
+    Path Type: max
+    
+      Delay    Time   Description
+    ---------------------------------------------------------
+       0.00    0.00   clock VCLK (rise edge)
+       0.00    0.00   clock network delay (ideal)
+       0.00    0.00 v input external delay
+       0.00    0.00 v a[14] (in)
+      87.10   87.10 ^ _1233_/Y (NOR5xp2_ASAP7_75t_R)
+      53.55  140.65 v _1515_/Y (OAI21xp33_ASAP7_75t_R)
+      31.63  172.28 v _1524_/Y (XOR2xp5_ASAP7_75t_R)
+      27.98  200.27 ^ _1525_/Y (XNOR2xp5_ASAP7_75t_R)
+      37.03  237.29 ^ _1556_/Y (XOR2xp5_ASAP7_75t_R)
+      29.11  266.40 ^ _1557_/Y (XNOR2x1_ASAP7_75t_R)
+      15.12  281.51 v _1558_/Y (NAND3xp33_ASAP7_75t_R)
+      42.02  323.53 ^ _1563_/Y (AOI21xp33_ASAP7_75t_R)
+      44.72  368.26 ^ _1614_/Y (XOR2xp5_ASAP7_75t_R)
+      49.07  417.33 v _1615_/Y (XNOR2x2_ASAP7_75t_R)
+      36.05  453.38 ^ _1616_/Y (NOR4xp25_ASAP7_75t_R)
+      35.14  488.53 v _1622_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      31.43  519.95 ^ _1822_/Y (OAI221xp5_ASAP7_75t_R)
+      31.56  551.51 v _1823_/Y (XOR2xp5_ASAP7_75t_R)
+      33.32  584.83 v _1825_/Y (AO21x1_ASAP7_75t_R)
+      22.12  606.95 v _1965_/Y (AND2x2_ASAP7_75t_R)
+      24.04  630.99 ^ _1969_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      33.55  664.53 v _1971_/Y (OAI21xp5_ASAP7_75t_R)
+      64.73  729.26 v _1976_/Y (OR5x1_ASAP7_75t_R)
+      48.21  777.48 v _1990_/Y (OR3x2_ASAP7_75t_R)
+      28.03  805.50 v _2013_/Y (OA31x2_ASAP7_75t_R)
+      52.99  858.49 ^ _2031_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      22.46  880.95 v _2154_/Y (NOR3xp33_ASAP7_75t_R)
+      36.94  917.90 v _2155_/Y (OA211x2_ASAP7_75t_R)
+      17.80  935.70 v _2156_/Y (BUFx6f_ASAP7_75t_R)
+       0.00  935.70 v y[6] (out)
+             935.70   data arrival time
+    
+     500.00  500.00   clock VCLK (rise edge)
+       0.00  500.00   clock network delay (ideal)
+       0.00  500.00   clock reconvergence pessimism
+       0.00  500.00   output external delay
+             500.00   data required time
+    ---------------------------------------------------------
+             500.00   data required time
+            -935.70   data arrival time
+    ---------------------------------------------------------
+            -435.70   slack (VIOLATED)
+
+Best so far: 94859.59764124473 area_delay_product (eval 17)
+
+[ASSISTANT]
+v10: delay improved to 936 but area rose to 103 → ADP 96343, slightly worse than v9. The Booth tree's sign-extension XORs are costly. v11: replace sign-extension with **sign-bit tricks** (hot-one constants + neg at MSB), compress the tree with the constants folded in (one free CSA input), and use a balanced 4-level CSA tree.
+  -> create_file(content="// fp_mul_e5f10 -- IEEE binary16 multiplier.\n// Booth radix-4 with sign-trick partial products, balanced CSA tree,\n// Kogge-Stone final add; input-parallel shift control; deep-subnormal bypass.\nmodule fp_mul_e5f10 (a, b, y);\n  input  [15:0] a;\n  input  [15:0] b;\n  output [15:0] y;\n\n  wire       sa = a[15], sb = b[15];\n  wire [4:0] ea = a[14:10], eb = b[14:10];\n  wire [9:0] fa = a[9:0],  fb = b[9:0];\n\n  wire eaz = ~|ea, ebz = ~|eb;\n  wire eao = &ea,  ebo = &eb;\n  wire faz = ~|fa, fbz = ~|fb;\n  wire za = eaz & faz, zb = ebz & fbz;\n  wire ia = eao & faz, ib = ebo & fbz;\n  wire nanx = (eao & ~faz) | (ebo & ~fbz) | (ia & zb) | (za & ib);\n  wire infx = ia | ib;\n  wire zeroin = za | zb;\n  wire sy = sa ^ sb;\n  wire subany = eaz | ebz;\n  wire subxor = eaz ^ ebz;\n\n  wire [3:0] lza = { ~|fa[9:2],\n                     ~|fa[9:6] & |fa[5:2],\n                     (~|fa[9:8] & |fa[7:6]) | (~|fa[9:4] & |fa[3:2]),\n                     (~fa[9] & fa[8]) | (~|fa[9:7] & fa[6]) | (~|fa[9:5] & fa[4])\n                       | (~|fa[9:3] & fa[2]) | (~|fa[9:1] & fa[0]) };\n  wire [3:0] lzb = { ~|fb[9:2],\n                     ~|fb[9:6] & |fb[5:2],\n                     (~|fb[9:8] & |fb[7:6]) | (~|fb[9:4] & |fb[3:2]),\n                     (~fb[9] & fb[8]) | (~|fb[9:7] & fb[6]) | (~|fb[9:5] & fb[4])\n                       | (~|fb[9:3] & fb[2]) | (~|fb[9:1] & fb[0]) };\n  wire [3:0] la0 = {4{eaz}} & lza;\n  wire [3:0] lb0 = {4{ebz}} & lzb;\n\n  wire [6:0] nla = {3'b0, ~la0};\n  wire [6:0] nlb = {3'b0, ~lb0};\n  wire [6:0] d_s1 = {2'b0, ea} ^ {2'b0, eb} ^ nla;\n  wire [6:0] d_c1 = (({2'b0, ea} & {2'b0, eb}) | ({2'b0, ea} & nla) | ({2'b0, eb} & nla)) << 1;\n  wire [6:0] d_s2 = d_s1 ^ d_c1 ^ nlb;\n  wire [6:0] d_c2 = ((d_s1 & d_c1) | (d_s1 & nlb) | (d_c1 & nlb)) << 1;\n  wire [6:0] d_s3 = d_s2 ^ d_c2 ^ 7'd82;\n  wire [6:0] d_c3 = ((d_s2 & d_c2) | (d_s2 & 7'd82) | (d_c2 & 7'd82)) << 1;\n  wire [6:0] D = d_s3 + d_c3;\n  wire is_sub = D[6];\n\n  wire [5:0] eas = {1'b0, ea | {4'b0, eaz}};\n  wire [5:0] ebs = {1'b0, eb | {4'b0, ebz}};\n  wire [5:0] esum = eas + ebs;\n  wire deep = (esum <= 6'd10);\n\n  wire [4:0] cs = {2'b11, ~subany, subany, subxor};\n  wire [4:0] us_s = ~ea ^ ~eb ^ cs;\n  wire [4:0] us_c = ((~ea & ~eb) | (~ea & cs) | (~eb & cs)) << 1;\n  wire [4:0] u_sub = us_s + us_c;\n\n  wire [4:0] cn = {2'b01, ~subany, subany, subxor};\n  wire [4:0] un_s = {1'b0, ~la0} ^ {1'b0, ~lb0} ^ cn;\n  wire [4:0] un_c = (({1'b0, ~la0} & {1'b0, ~lb0}) | ({1'b0, ~la0} & cn) | ({1'b0, ~lb0} & cn)) << 1;\n  wire [4:0] u_norm = un_s + un_c;\n\n  wire [3:0] u = is_sub ? u_sub[3:0] : u_norm[3:0];\n\n  // ---------------- Booth radix-4 multiplier ----------------\n  wire [10:0] ma = {~eaz, fa};   // multiplicand M\n  wire [10:0] mb = {~ebz, fb};   // multiplier B\n  wire [12:0] bx = {1'b0, mb, 1'b0};\n\n  // pp row i: (mag ^ ng) << 2i  + ng at bit 12+2i ; constant hot-ones folded\n  // into K. Sum of rows + K == M*B (mod 2^23).\n  wire [22:0] rows [0:5];\n  wire [5:0]  ng;\n  genvar i;\n  generate\n    for (i = 0; i < 6; i = i + 1) begin : g_row\n      wire x0 = bx[2*i], x1 = bx[2*i+1], x2 = bx[2*i+2];\n      wire one = x0 ^ x1;\n      wire two = (x2 & ~x1 & ~x0) | (~x2 & x1 & x0);\n      wire ngl = x2 & ~(x0 & x1);\n      wire [11:0] mag = ({12{one}} & {1'b0, ma}) | ({12{two}} & {ma, 1'b0});\n      wire [11:0] magx = mag ^ {12{ngl}};\n      assign ng[i] = ngl;\n      assign rows[i] = ({11'b0, magx} << (2*i)) | ({23{ngl}} & (23'd1 << (12 + 2*i)));\n    end\n  endgenerate\n  // K = sum_i (2^(12+2i) - 2^(2i)) mod 2^23 = 23'h554000\n  localparam [22:0] K = 23'h554000;\n\n  // balanced CSA tree: 7 rows -> 2\n  wire [22:0] s1 = rows[0] ^ rows[1] ^ rows[2];\n  wire [22:0] c1 = ((rows[0] & rows[1]) | (rows[0] & rows[2]) | (rows[1] & rows[2])) << 1;\n  wire [22:0] s2 = rows[3] ^ rows[4] ^ rows[5];\n  wire [22:0] c2 = ((rows[3] & rows[4]) | (rows[3] & rows[5]) | (rows[4] & rows[5])) << 1;\n  wire [22:0] s3 = s1 ^ c1 ^ s2;\n  wire [22:0] c3 = ((s1 & c1) | (s1 & s2) | (c1 & s2)) << 1;\n  wire [22:0] s4 = c2 ^ c3 ^ K;\n  wire [22:0] c4 = ((c2 & c3) | (c2 & K) | (c3 & K)) << 1;\n  wire [22:0] s5 = s3 ^ s4 ^ c4;\n  wire [22:0] c5 = ((s3 & s4) | (s3 & c4) | (s4 & c4)) << 1;\n\n  // Kogge-Stone 22-bit final adder\n  wire [21:0] g0 = s5[21:0] & c5[21:0];\n  wire [21:0] p0 = s5[21:0] ^ c5[21:0];\n  wire [21:0] g1 = g0 | (p0 & {g0[20:0], 1'b0});\n  wire [21:0] p1 = p0 & {p0[20:0], 1'b0};\n  wire [21:0] g2 = g1 | (p1 & {g1[19:0], 2'b0});\n  wire [21:0] p2 = p1 & {p1[19:0], 2'b0};\n  wire [21:0] g3 = g2 | (p2 & {g2[17:0], 4'b0});\n  wire [21:0] p3 = p2 & {p2[17:0], 4'b0};\n  wire [21:0] g4 = g3 | (p3 & {g3[13:0], 8'b0});\n  wire [21:0] p4 = p3 & {p3[13:0], 8'b0};\n  wire [21:0] g5 = g4 | (p4 & {g4[5:0], 16'b0});\n  wire [21:0] P = p0 ^ {g5[20:0], 1'b0};\n  // ----------------------------------------------------------\n\n  wire [45:0] f0 = {P, 24'b0};\n  wire [45:0] f1 = u[3] ? (f0 >> 8) : f0;\n  wire        a1 = u[3] & (|f0[30:23]);\n  wire [45:0] f2 = u[2] ? (f1 >> 4) : f1;\n  wire        a2 = a1 | (u[2] & (|f1[26:23]));\n  wire [45:0] f3 = u[1] ? (f2 >> 2) : f2;\n  wire        a3 = a2 | (u[1] & (|f2[24:23]));\n  wire [45:0] f4 = u[0] ? (f3 >> 1) : f3;\n  wire        stkp = a3 | (u[0] & f3[23]);\n\n  wire [11:0] Qp = f4[35:24];\n  wire        gp = f4[23];\n\n  wire        r    = Qp[11];\n  wire        rnd0 = gp & (stkp | Qp[0]);\n  wire        rnd1 = Qp[0] & (stkp | gp | Qp[1]);\n  wire [11:0] Qr0  = {1'b0, Qp[10:0]} + {11'b0, rnd0};\n  wire [11:0] Qr1  = {1'b0, Qp[11:1]} + {11'b0, rnd1};\n  wire [11:0] Qr   = r ? Qr1 : Qr0;\n  wire        carry = Qr[11];\n\n  wire [4:0] D1 = D[4:0] + 5'd1;\n  wire [4:0] D2 = D[4:0] + 5'd2;\n  wire [4:0] expbase = r ? D2 : D1;\n  wire [4:0] expn = expbase + {4'b0, carry};\n  wire ovf_hi = ~D[6] & (D[5] | (&D[4:1]));\n  wire ovf_45 = (D == 7'd29);\n  wire ovf_44 = (D == 7'd28);\n  wire ovf = ovf_hi | (ovf_45 & (r | carry)) | (ovf_44 & r & carry);\n\n  wire [4:0] expc = is_sub ? {3'b0, Qr[11:10]} : (ovf ? 5'd31 : expn);\n  wire [4:0] expc_m = expc & {5{~zeroin}};\n  wire [9:0] fracc = ovf ? 10'd0 : Qr[9:0];\n\n  wire [3:0] ud = 4'd10 - esum[3:0];\n  wire [16:0] fd0 = {P[21:15], 10'b0};\n  wire [16:0] fd1 = ud[3] ? (fd0 >> 8) : fd0;\n  wire        b1  = ud[3] & (|fd0[17:10]);\n  wire [16:0] fd2 = ud[2] ? (fd1 >> 4) : fd1;\n  wire        b2  = b1 | (ud[2] & (|fd1[13:10]));\n  wire [16:0] fd3 = ud[1] ? (fd2 >> 2) : fd2;\n  wire        b3  = b2 | (ud[1] & (|fd2[11:10]));\n  wire [16:0] fd4 = ud[0] ? (fd3 >> 1) : fd3;\n  wire        stkdeep = b3 | (ud[0] & fd3[10]) | (|P[14:0]);\n  wire [5:0]  Qd  = fd4[16:11];\n  wire        gd  = fd4[10];\n  wire        rndd = gd & (stkdeep | Qd[0]);\n  wire [6:0]  fracd = {1'b0, Qd} + {6'b0, rndd};\n\n  assign y = nanx ? 16'h7E00 :\n             infx ? {sy, 5'd31, 10'd0} :\n             deep ? {sy, 8'b0, fracd} : {sy, expc_m, fracc};\nendmodule\n", filename='design_v11.v')
+
+[TOOL RESULT]
+[Step 45/60]
+Created file: design_v11.v
+
+[ASSISTANT]
+K verified: sum(2^(12+2i)−2^(2i)) = 5,586,944−16,384 = 0x554000. Evaluating v11:
+  -> run_evaluation(filename='design_v11.v')
+
+[TOOL RESULT]
+[Step 46/60]
+=== Evaluation Result ===
+Correctness: FAIL
+  Lint: OK
+  Sim:  FAIL
+  Checks (fails/tot): 15755851/18874371
+  Sim output: TB_ERROR a=32771 b=25721 expected_y=35510 actual_y=35508
+TB_ERROR a=29985 b=3 expected_y=7090 actual_y=7089
+TB_ERROR a=0 b=3754 expected_y=0 actual_y=1
+TB_ERROR a=0 b=3856 expected_y=0 actual_y=1
+TB .. tb: FAIL
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/private/runs/fpmul-adp/qwen4-max/fpmul_f16_verilog/qwen_qwen4-max/20261121_212449/workspace/tb.sv:79: Verilog $stop
+Aborting...
+
+Cost: FAIL
+  Cost error: PPA extraction failed: Verilator simulation failed (rc=1); tail:
+TB_ERROR a=32771 b=25721 expected_y=35510 actual_y=35508
+TB_ERROR a=29985 b=3 expected_y=7090 actual_y=7089
+TB_ERROR a=0 b=3754 expected_y=0 actual_y=1
+TB_ERROR a=0 b=3856 expected_y=0 actual_y=1
+TB_ERROR a=0 b=3780 expected_y=0 actual_y=1
+TB_ERROR a=0 b=3938 expected_y=0 actual_y=1
+TB_ERROR a=0 b=3707 expected_y=0 actual_y=1
+TB_ERROR a=0 b=3901 expected_y=0 actual_y=1
+TB_ERROR a=0 b=3815 expected_y=0 actual_y=1
+TB_ERROR a=0 b=3955 expected_y=0 actual_y=1
+TB_SUMMARY total=18874371 errors=15755851
+[1887437100] %Fatal: tb.sv:79: Assertion failed in tb: FAIL
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/private/runs/fpmul-adp/qwen4-max/fpmul_f16_verilog/qwen_qwen4-max/20261121_212449/workspace/tb.sv:79: Verilog $stop
+Aborting...
+
+; see /tmp/ppa_worker_mme1mvd_/verilator_netlist_out.log
+
+Best so far: 94859.59764124473 area_delay_product (eval 17)
+
+[ASSISTANT]
+The sign trick is wrong: the sign-extension constant must be at bit **11+2i** (just above the 12-bit magnitude), not 12+2i, and the +1 correction stays at bit 2i. K = Σ(2^(11+2i)−2^(2i)) = 0x2A9555.
+  -> edit_file(filename='design_v11.v', new_string="      assign rows[i] = ({11'b0, magx} << (2*i)) | ({23{ngl}} & (23'd1 << (11 + 2*i)));\n    end\n  endgenerate\n  // K = sum_i (2^(11+2i) - 2^(2i)) mod 2^23 = 23'h2A9555\n  localparam [22:0] K = 23'h2A9555;", old_string="      assign rows[i] = ({11'b0, magx} << (2*i)) | ({23{ngl}} & (23'd1 << (12 + 2*i)));\n    end\n  endgenerate\n  // K = sum_i (2^(12+2i) - 2^(2i)) mod 2^23 = 23'h554000\n  localparam [22:0] K = 23'h554000;")
+
+[TOOL RESULT]
+[Step 47/60]
+Edited file: design_v11.v
+
+[ASSISTANT]
+The correct identity: −mag·2^2i ≡ (mag^ng)·2^2i + ng·2^(11+2i) + K_i with K_i = 2^(11+2i)−2^(2i) (for 12-bit mag). K=0x2A9555 verified by hand. Evaluating:
+  -> run_evaluation(filename='design_v11.v')
+
+[TOOL RESULT]
+[Step 48/60]
+=== Evaluation Result ===
+Correctness: FAIL
+  Lint: OK
+  Sim:  FAIL
+  Checks (fails/tot): 15614490/18874371
+  Sim output: TB_ERROR a=3 b=26625 expected_y=3586 actual_y=3244
+TB_ERROR a=32771 b=25721 expected_y=35510 actual_y=35166
+TB_ERROR a=29985 b=3 expected_y=7090 actual_y=7470
+TB_ERROR a=0 b=3072 expected_y=0 actual .. tb: FAIL
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/private/runs/fpmul-adp/qwen4-max/fpmul_f16_verilog/qwen_qwen4-max/20261121_212449/workspace/tb.sv:79: Verilog $stop
+Aborting...
+
+Cost: FAIL
+  Cost error: PPA extraction failed: Verilator simulation failed (rc=1); tail:
+TB_ERROR a=3 b=26625 expected_y=3586 actual_y=3244
+TB_ERROR a=32771 b=25721 expected_y=35510 actual_y=35166
+TB_ERROR a=29985 b=3 expected_y=7090 actual_y=7470
+TB_ERROR a=0 b=3072 expected_y=0 actual_y=1
+TB_ERROR a=0 b=3073 expected_y=0 actual_y=1
+TB_ERROR a=0 b=3074 expected_y=0 actual_y=1
+TB_ERROR a=0 b=3075 expected_y=0 actual_y=1
+TB_ERROR a=0 b=4095 expected_y=0 actual_y=1
+TB_ERROR a=0 b=4094 expected_y=0 actual_y=1
+TB_ERROR a=0 b=3754 expected_y=0 actual_y=1
+TB_SUMMARY total=18874371 errors=15614490
+[1887437100] %Fatal: tb.sv:79: Assertion failed in tb: FAIL
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/private/runs/fpmul-adp/qwen4-max/fpmul_f16_verilog/qwen_qwen4-max/20261121_212449/workspace/tb.sv:79: Verilog $stop
+Aborting...
+
+; see /tmp/ppa_worker_et32mjv3/verilator_netlist_out.log
+
+Best so far: 94859.59764124473 area_delay_product (eval 17)
+
+[ASSISTANT]
+  -> edit_file(filename='design_v11.v', new_string="  // K = sum_i (2^(12+2i) - 2^(2i)) mod 2^23 = 23'h554000\n  localparam [22:0] K = 23'h554000;", old_string="  // K = sum_i (2^(11+2i) - 2^(2i)) mod 2^23 = 23'h2A9555\n  localparam [22:0] K = 23'h2A9555;")
+
+[TOOL RESULT]
+[Step 49/60]
+Edited file: design_v11.v
+
+[ASSISTANT]
+  -> edit_file(filename='design_v11.v', new_string="      assign rows[i] = ({11'b0, magx} << (2*i)) | ({23{ngl}} & (23'd1 << (12 + 2*i)));", old_string="      assign rows[i] = ({11'b0, magx} << (2*i)) | ({23{ngl}} & (23'd1 << (11 + 2*i)));")
+
+[TOOL RESULT]
+[Step 50/60]
+Edited file: design_v11.v
+
+[ASSISTANT]
+The sign trick needs `~ng` at bit 12+2i, a separate disjoint `cv` of `ng` at bit 2i (the +1s), and constant K=−Σ2^(12+2i)=0x2AB000. Let me rewrite the multiplier section correctly:
+  -> edit_file(filename='design_v11.v', new_string="  // pp row i: (mag^ng)<<2i  with ~ng at bit 12+2i (sign trick); the +1s (ng at\n  // bit 2i) go in disjoint vector cv; constant K cancels the sign offsets.\n  wire [22:0] rows [0:5];\n  wire [5:0]  ng;\n  genvar i;\n  generate\n    for (i = 0; i < 6; i = i + 1) begin : g_row\n      wire x0 = bx[2*i], x1 = bx[2*i+1], x2 = bx[2*i+2];\n      wire one = x0 ^ x1;\n      wire two = (x2 & ~x1 & ~x0) | (~x2 & x1 & x0);\n      wire ngl = x2 & ~(x0 & x1);\n      wire [11:0] mag = ({12{one}} & {1'b0, ma}) | ({12{two}} & {ma, 1'b0});\n      wire [11:0] magx = mag ^ {12{ngl}};\n      assign ng[i] = ngl;\n      assign rows[i] = ({11'b0, magx} << (2*i)) | ({23{~ngl}} & (23'd1 << (12 + 2*i)));\n    end\n  endgenerate\n  // cv: ng[i] at bit 2i (disjoint); K = -sum_i 2^(12+2i) mod 2^23 = 23'h2AB000\n  wire [22:0] cv = {11'b0, ng[5], 1'b0, ng[4], 1'b0, ng[3], 1'b0, ng[2], 1'b0, ng[1], 1'b0, ng[0]};\n  localparam [22:0] K = 23'h2AB000;\n\n  // balanced CSA tree: 6 rows + cv + K -> 2\n  wire [22:0] s1 = rows[0] ^ rows[1] ^ rows[2];\n  wire [22:0] c1 = ((rows[0] & rows[1]) | (rows[0] & rows[2]) | (rows[1] & rows[2])) << 1;\n  wire [22:0] s2 = rows[3] ^ rows[4] ^ rows[5];\n  wire [22:0] c2 = ((rows[3] & rows[4]) | (rows[3] & rows[5]) | (rows[4] & rows[5])) << 1;\n  wire [22:0] s3 = s1 ^ c1 ^ s2;\n  wire [22:0] c3 = ((s1 & c1) | (s1 & s2) | (c1 & s2)) << 1;\n  wire [22:0] s4 = c2 ^ cv ^ K;\n  wire [22:0] c4 = ((c2 & cv) | (c2 & K) | (cv & K)) << 1;\n  wire [22:0] s5 = s3 ^ c3 ^ s4;\n  wire [22:0] c5 = ((s3 & c3) | (s3 & s4) | (c3 & s4)) << 1;\n  wire [22:0] s6 = s5 ^ c5 ^ c4;\n  wire [22:0] c6 = ((s5 & c5) | (s5 & c4) | (c5 & c4)) << 1;", old_string="  // pp row i: (mag ^ ng) << 2i  + ng at bit 12+2i ; constant hot-ones folded\n  // into K. Sum of rows + K == M*B (mod 2^23).\n  wire [22:0] rows [0:5];\n  wire [5:0]  ng;\n  genvar i;\n  generate\n    for (i = 0; i < 6; i = i + 1) begin : g_row\n      wire x0 = bx[2*i], x1 = bx[2*i+1], x2 = bx[2*i+2];\n      wire one = x0 ^ x1;\n      wire two = (x2 & ~x1 & ~x0) | (~x2 & x1 & x0);\n      wire ngl = x2 & ~(x0 & x1);\n      wire [11:0] mag = ({12{one}} & {1'b0, ma}) | ({12{two}} & {ma, 1'b0});\n      wire [11:0] magx = mag ^ {12{ngl}};\n      assign ng[i] = ngl;\n      assign rows[i] = ({11'b0, magx} << (2*i)) | ({23{ngl}} & (23'd1 << (12 + 2*i)));\n    end\n  endgenerate\n  // K = sum_i (2^(12+2i) - 2^(2i)) mod 2^23 = 23'h554000\n  localparam [22:0] K = 23'h554000;\n\n  // balanced CSA tree: 7 rows -> 2\n  wire [22:0] s1 = rows[0] ^ rows[1] ^ rows[2];\n  wire [22:0] c1 = ((rows[0] & rows[1]) | (rows[0] & rows[2]) | (rows[1] & rows[2])) << 1;\n  wire [22:0] s2 = rows[3] ^ rows[4] ^ rows[5];\n  wire [22:0] c2 = ((rows[3] & rows[4]) | (rows[3] & rows[5]) | (rows[4] & rows[5])) << 1;\n  wire [22:0] s3 = s1 ^ c1 ^ s2;\n  wire [22:0] c3 = ((s1 & c1) | (s1 & s2) | (c1 & s2)) << 1;\n  wire [22:0] s4 = c2 ^ c3 ^ K;\n  wire [22:0] c4 = ((c2 & c3) | (c2 & K) | (c3 & K)) << 1;\n  wire [22:0] s5 = s3 ^ s4 ^ c4;\n  wire [22:0] c5 = ((s3 & s4) | (s3 & c4) | (s4 & c4)) << 1;")
+
+[TOOL RESULT]
+[Step 51/60]
+Edited file: design_v11.v
+
+[ASSISTANT]
+The tree now ends at s6/c6 but the KS adder still uses s5/c5 — fixing:
+  -> edit_file(filename='design_v11.v', new_string='  wire [21:0] g0 = s6[21:0] & c6[21:0];\n  wire [21:0] p0 = s6[21:0] ^ c6[21:0];', old_string='  wire [21:0] g0 = s5[21:0] & c5[21:0];\n  wire [21:0] p0 = s5[21:0] ^ c5[21:0];')
+
+[TOOL RESULT]
+[Step 52/60]
+Edited file: design_v11.v
+
+[ASSISTANT]
+The math is now right (sign trick with ~ng at bit 12+2i, +1s in disjoint cv, K=−Σ2^(12+2i)=0x2AB000; verified K by summation). Evaluating:
+  -> run_evaluation(filename='design_v11.v')
+
+[TOOL RESULT]
+[Step 53/60]
+=== Evaluation Result ===
+Correctness: PASS
+  Lint: OK
+  Sim:  OK
+  Checks (fails/tot): 0/18874371
+Cost: OK
+  area_delay_product: 90629.40359469765
+  Metrics:
+    area_delay_product: 90629.40359469765
+    delay: 911.9731
+    area: 99.37727724063095
+    power_probabilistic_fixed_clock: 0.00753
+    target_delay: 500.0
+    worst_slack: -411.97
+  Worst timing path:
+    Startpoint: b[14] (input port clocked by VCLK)
+    Endpoint: y[14] (output port clocked by VCLK)
+    Path Group: VCLK
+    Path Type: max
+    
+      Delay    Time   Description
+    ---------------------------------------------------------
+       0.00    0.00   clock VCLK (rise edge)
+       0.00    0.00   clock network delay (ideal)
+       0.00    0.00 v input external delay
+       0.00    0.00 v b[14] (in)
+      98.00   98.00 ^ _1103_/Y (NOR5xp2_ASAP7_75t_R)
+      35.89  133.89 v _1244_/Y (NOR2x1_ASAP7_75t_R)
+      21.18  155.07 ^ _1247_/Y (NOR2xp67_ASAP7_75t_R)
+      28.99  184.05 ^ _1248_/Y (BUFx3_ASAP7_75t_R)
+      15.75  199.80 v _1382_/Y (NAND2x1_ASAP7_75t_R)
+      27.73  227.54 v _1389_/Y (XNOR2x1_ASAP7_75t_R)
+      28.25  255.79 v _1403_/Y (XNOR2x1_ASAP7_75t_R)
+      27.96  283.75 v _1417_/Y (XOR2x1_ASAP7_75t_R)
+      25.07  308.82 ^ _1418_/Y (XNOR2xp5_ASAP7_75t_R)
+      43.68  352.50 ^ _1472_/Y (XOR2xp5_ASAP7_75t_R)
+      38.35  390.84 v _1473_/Y (XOR2x2_ASAP7_75t_R)
+      23.71  414.55 v _1643_/Y (AND2x2_ASAP7_75t_R)
+      49.00  463.56 ^ _1659_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      37.98  501.54 v _1762_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      38.94  540.48 ^ _1801_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      22.94  563.41 v _1932_/Y (XNOR2xp5_ASAP7_75t_R)
+      21.81  585.23 ^ _1934_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      21.92  607.14 ^ _1935_/Y (OR3x1_ASAP7_75t_R)
+      28.39  635.53 v _1937_/Y (AOI31xp33_ASAP7_75t_R)
+      61.88  697.41 v _1944_/Y (OR4x2_ASAP7_75t_R)
+      46.58  743.98 ^ _1956_/Y (NOR5xp2_ASAP7_75t_R)
+      47.38  791.37 v _2104_/Y (OAI211xp5_ASAP7_75t_R)
+      50.09  841.45 ^ _2136_/Y (NOR5xp2_ASAP7_75t_R)
+      26.50  867.95 ^ _2140_/Y (XNOR2xp5_ASAP7_75t_R)
+      18.08  886.03 v _2141_/Y (A2O1A1Ixp33_ASAP7_75t_R)
+      25.94  911.97 v _2142_/Y (BUFx3_ASAP7_75t_R)
+       0.00  911.97 v y[14] (out)
+             911.97   data arrival time
+    
+     500.00  500.00   clock VCLK (rise edge)
+       0.00  500.00   clock network delay (ideal)
+       0.00  500.00   clock reconvergence pessimism
+       0.00  500.00   output external delay
+             500.00   data required time
+    ---------------------------------------------------------
+             500.00   data required time
+            -911.97   data arrival time
+    ---------------------------------------------------------
+            -411.97   slack (VIOLATED)
+
+Best so far: 90629.40359469765 area_delay_product (eval 22)
+
+[ASSISTANT]
+v11 passes at **90629** (delay 912, area 99.4). Now the critical path ends at the exponent bits (y[14]), where `ovf` waits for the late `r|carry`. Fix: precompute three overflow candidates (no r/carry, no r, r&carry) from D early, and mux by the late bits only at the end. Also fold the final +carry into a mux of precomputed D1/D2/D3.
+  -> edit_file(filename='design_v11.v', new_string="  wire [4:0] D1 = D[4:0] + 5'd1;\n  wire [4:0] D2 = D[4:0] + 5'd2;\n  wire [4:0] D3 = D[4:0] + 5'd3;\n  wire [4:0] expn = carry ? (r ? D3 : D2) : (r ? D2 : D1);\n  wire ovf_hi = ~D[6] & (D[5] | (&D[4:1]));\n  // overflow candidates precomputed (no late r/carry in the compare logic)\n  wire ovf0 = ovf_hi | (D == 7'd29);                 // r=0, carry=0\n  wire ovf1 = ovf_hi | (D == 7'd29) | (D == 7'd28);  // r|carry = 1\n  wire ovf2 = ovf_hi | (D == 7'd28);                 // r&carry = 1\n  wire ovf = (r & carry) ? ovf2 : ((r | carry) ? ovf1 : ovf0);", old_string="  wire [4:0] D1 = D[4:0] + 5'd1;\n  wire [4:0] D2 = D[4:0] + 5'd2;\n  wire [4:0] expbase = r ? D2 : D1;\n  wire [4:0] expn = expbase + {4'b0, carry};\n  wire ovf_hi = ~D[6] & (D[5] | (&D[4:1]));\n  wire ovf_45 = (D == 7'd29);\n  wire ovf_44 = (D == 7'd28);\n  wire ovf = ovf_hi | (ovf_45 & (r | carry)) | (ovf_44 & r & carry);")
+
+[TOOL RESULT]
+[Step 54/60]
+Edited file: design_v11.v
+
+[ASSISTANT]
+Saving as v12 and evaluating:
+  -> run_evaluation(filename='design_v11.v')
+
+[TOOL RESULT]
+[Step 55/60]
+=== Evaluation Result ===
+Correctness: FAIL
+  Lint: OK
+  Sim:  FAIL
+  Checks (fails/tot): 34496/18874371
+  Sim output: TB_ERROR a=17892 b=61563 expected_y=64153 actual_y=64512
+TB_ERROR a=51196 b=60488 expected_y=30790 actual_y=31744
+TB_ERROR a=57983 b=20908 expected_y=63643 actual_y=64512
+TB_ERROR a=21385 b=57768 ex .. tb: FAIL
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/private/runs/fpmul-adp/qwen4-max/fpmul_f16_verilog/qwen_qwen4-max/20261121_212449/workspace/tb.sv:79: Verilog $stop
+Aborting...
+
+Cost: FAIL
+  Cost error: PPA extraction failed: Verilator simulation failed (rc=1); tail:
+TB_ERROR a=17892 b=61563 expected_y=64153 actual_y=64512
+TB_ERROR a=51196 b=60488 expected_y=30790 actual_y=31744
+TB_ERROR a=57983 b=20908 expected_y=63643 actual_y=64512
+TB_ERROR a=21385 b=57768 expected_y=63828 actual_y=64512
+TB_ERROR a=24646 b=21847 expected_y=31156 actual_y=31744
+TB_ERROR a=26879 b=19162 expected_y=30791 actual_y=31744
+TB_ERROR a=24616 b=21834 expected_y=31103 actual_y=31744
+TB_ERROR a=60324 b=51907 expected_y=31349 actual_y=31744
+TB_ERROR a=20631 b=59125 expected_y=64508 actual_y=64512
+TB_ERROR a=25737 b=53678 expected_y=64113 actual_y=64512
+TB_SUMMARY total=18874371 errors=34496
+[1887437100] %Fatal: tb.sv:79: Assertion failed in tb: FAIL
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/private/runs/fpmul-adp/qwen4-max/fpmul_f16_verilog/qwen_qwen4-max/20261121_212449/workspace/tb.sv:79: Verilog $stop
+Aborting...
+
+; see /tmp/ppa_worker_cz0g_mey/verilator_netlist_out.log
+
+Best so far: 90629.40359469765 area_delay_product (eval 22)
+
+[ASSISTANT]
+The bug: ovf1 (exactly one of r/carry) must only include D==29, not D==28 (which needs both). Fixing:
+  -> edit_file(filename='design_v11.v', new_string="  wire ovf1 = ovf_hi | (D == 7'd29);                 // r|carry = 1 (exactly one)", old_string="  wire ovf1 = ovf_hi | (D == 7'd29) | (D == 7'd28);  // r|carry = 1")
+
+[TOOL RESULT]
+[Step 56/60]
+Edited file: design_v11.v
+
+[ASSISTANT]
+  -> run_evaluation(filename='design_v11.v')
+
+[TOOL RESULT]
+[Step 57/60]
+=== Evaluation Result ===
+Correctness: FAIL
+  Lint: OK
+  Sim:  FAIL
+  Checks (fails/tot): 12832/18874371
+  Sim output: TB_ERROR a=17892 b=61563 expected_y=64153 actual_y=64512
+TB_ERROR a=24646 b=21847 expected_y=31156 actual_y=31744
+TB_ERROR a=24616 b=21834 expected_y=31103 actual_y=31744
+TB_ERROR a=20631 b=59125 ex .. tb: FAIL
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/private/runs/fpmul-adp/qwen4-max/fpmul_f16_verilog/qwen_qwen4-max/20261121_212449/workspace/tb.sv:79: Verilog $stop
+Aborting...
+
+Cost: FAIL
+  Cost error: PPA extraction failed: Verilator simulation failed (rc=1); tail:
+TB_ERROR a=17892 b=61563 expected_y=64153 actual_y=64512
+TB_ERROR a=24646 b=21847 expected_y=31156 actual_y=31744
+TB_ERROR a=24616 b=21834 expected_y=31103 actual_y=31744
+TB_ERROR a=20631 b=59125 expected_y=64508 actual_y=64512
+TB_ERROR a=25737 b=53678 expected_y=64113 actual_y=64512
+TB_ERROR a=16300 b=63509 expected_y=64468 actual_y=64512
+TB_ERROR a=57879 b=54519 expected_y=31631 actual_y=31744
+TB_ERROR a=51201 b=60806 expected_y=31111 actual_y=31744
+TB_ERROR a=22980 b=23553 expected_y=31173 actual_y=31744
+TB_ERROR a=62588 b=16482 expected_y=63722 actual_y=64512
+TB_SUMMARY total=18874371 errors=12832
+[1887437100] %Fatal: tb.sv:79: Assertion failed in tb: FAIL
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/private/runs/fpmul-adp/qwen4-max/fpmul_f16_verilog/qwen_qwen4-max/20261121_212449/workspace/tb.sv:79: Verilog $stop
+Aborting...
+
+; see /tmp/ppa_worker_bzabu6fi/verilator_netlist_out.log
+
+Best so far: 90629.40359469765 area_delay_product (eval 22)
+
+[ASSISTANT]
+ovf0 (r=carry=0) should be just ovf_hi — D==29 needs at least one increment. Fixing:
+  -> edit_file(filename='design_v11.v', new_string='  wire ovf0 = ovf_hi;                                // r=0, carry=0', old_string="  wire ovf0 = ovf_hi | (D == 7'd29);                 // r=0, carry=0")
+
+[TOOL RESULT]
+[Step 58/60]
+Edited file: design_v11.v
+
+[ASSISTANT]
+  -> run_evaluation(filename='design_v11.v')
+
+[TOOL RESULT]
+[Step 59/60]
+=== Evaluation Result ===
+Correctness: PASS
+  Lint: OK
+  Sim:  OK
+  Checks (fails/tot): 0/18874371
+Cost: OK
+  area_delay_product: 96579.84872155426
+  Metrics:
+    area_delay_product: 96579.84872155426
+    delay: 961.1335
+    area: 100.4853630859337
+    power_probabilistic_fixed_clock: 0.00774
+    target_delay: 500.0
+    worst_slack: -461.13
+  Worst timing path:
+    Startpoint: a[14] (input port clocked by VCLK)
+    Endpoint: y[6] (output port clocked by VCLK)
+    Path Group: VCLK
+    Path Type: max
+    
+      Delay    Time   Description
+    ---------------------------------------------------------
+       0.00    0.00   clock VCLK (rise edge)
+       0.00    0.00   clock network delay (ideal)
+       0.00    0.00 v input external delay
+       0.00    0.00 v a[14] (in)
+      31.49   31.49 ^ _1125_/Y (NOR5xp2_ASAP7_75t_R)
+      39.55   71.04 ^ _1126_/Y (BUFx2_ASAP7_75t_R)
+      52.85  123.89 v _1632_/Y (NAND5xp2_ASAP7_75t_R)
+      50.16  174.05 ^ _1638_/Y (XNOR2xp5_ASAP7_75t_R)
+      39.05  213.10 ^ _1654_/Y (XOR2xp5_ASAP7_75t_R)
+      27.71  240.81 ^ _1655_/Y (XNOR2x1_ASAP7_75t_R)
+      26.37  267.18 ^ _1669_/Y (XNOR2xp5_ASAP7_75t_R)
+      15.84  283.02 v _1670_/Y (INVx1_ASAP7_75t_R)
+      29.26  312.28 ^ _1682_/Y (MAJIxp5_ASAP7_75t_R)
+      27.51  339.78 v _1683_/Y (MAJIxp5_ASAP7_75t_R)
+      48.29  388.07 ^ _1684_/Y (MAJIxp5_ASAP7_75t_R)
+      28.70  416.77 ^ _1713_/Y (AO21x1_ASAP7_75t_R)
+      27.72  444.48 v _1714_/Y (OAI21xp33_ASAP7_75t_R)
+      54.13  498.61 v _1715_/Y (HB1xp67_ASAP7_75t_R)
+      33.94  532.55 ^ _1883_/Y (OAI211xp5_ASAP7_75t_R)
+      24.93  557.48 v _1911_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      30.92  588.40 ^ _1912_/Y (AOI211xp5_ASAP7_75t_R)
+      27.39  615.79 v _1913_/Y (AOI21xp33_ASAP7_75t_R)
+      53.96  669.75 v _1934_/Y (OR4x1_ASAP7_75t_R)
+      80.50  750.25 ^ _1955_/Y (NOR5xp2_ASAP7_75t_R)
+      64.36  814.62 v _1959_/Y (NAND5xp2_ASAP7_75t_R)
+      63.74  878.36 ^ _1979_/Y (A2O1A1Ixp33_ASAP7_75t_R)
+      27.06  905.42 v _2093_/Y (AOI211xp5_ASAP7_75t_R)
+      37.53  942.95 v _2095_/Y (OA211x2_ASAP7_75t_R)
+      18.18  961.13 v _2096_/Y (BUFx4f_ASAP7_75t_R)
+       0.00  961.13 v y[6] (out)
+             961.13   data arrival time
+    
+     500.00  500.00   clock VCLK (rise edge)
+       0.00  500.00   clock network delay (ideal)
+       0.00  500.00   clock reconvergence pessimism
+       0.00  500.00   output external delay
+             500.00   data required time
+    ---------------------------------------------------------
+             500.00   data required time
+            -961.13   data arrival time
+    ---------------------------------------------------------
+            -461.13   slack (VIOLATED)
+
+Best so far: 90629.40359469765 area_delay_product (eval 22)
+
+[ASSISTANT]
+The overflow-candidate mux regressed (96580). Reverting to the exact eval-22 formulation that scored 90629, and running a final confirmation:
+  -> edit_file(filename='design_v11.v', new_string="  wire [4:0] D1 = D[4:0] + 5'd1;\n  wire [4:0] D2 = D[4:0] + 5'd2;\n  wire [4:0] expbase = r ? D2 : D1;\n  wire [4:0] expn = expbase + {4'b0, carry};\n  wire ovf_hi = ~D[6] & (D[5] | (&D[4:1]));\n  wire ovf_45 = (D == 7'd29);\n  wire ovf_44 = (D == 7'd28);\n  wire ovf = ovf_hi | (ovf_45 & (r | carry)) | (ovf_44 & r & carry);", old_string="  wire [4:0] D1 = D[4:0] + 5'd1;\n  wire [4:0] D2 = D[4:0] + 5'd2;\n  wire [4:0] D3 = D[4:0] + 5'd3;\n  wire [4:0] expn = carry ? (r ? D3 : D2) : (r ? D2 : D1);\n  wire ovf_hi = ~D[6] & (D[5] | (&D[4:1]));\n  // overflow candidates precomputed (no late r/carry in the compare logic)\n  wire ovf0 = ovf_hi;                                // r=0, carry=0\n  wire ovf1 = ovf_hi | (D == 7'd29);                 // r|carry = 1 (exactly one)\n  wire ovf2 = ovf_hi | (D == 7'd28);                 // r&carry = 1\n  wire ovf = (r & carry) ? ovf2 : ((r | carry) ? ovf1 : ovf0);")
+
+[TOOL RESULT]
+[Step 60/60]
+Edited file: design_v11.v
+
+[USER]
+The design session is now over. Final result: PASS, best cost: 9.063e+04 area_delay_product.
+
+Please write a brief summary covering:
+1. What approaches did you try and what worked best?
+2. What optimizations had the most impact?
+3. What didn't work or caused regressions?
+4. Lessons learned and what you would do differently next time.
+
+Your design files are carried over to the next agent, so refer to them by filename where useful.
+Be concise and specific.
+
+[ASSISTANT]
+## Summary
+
+**Final result: PASS, best ADP ≈ 90,629** (`design_v11.v`, eval 22: area 99.38, delay 911.97 ps) vs. starting point 145,429 — a **38% reduction**. Note: my last edit restored `design_v11.v` byte-for-byte to the eval-22 formulation, so the file matches the best-scoring design even though the revert wasn't re-evaluated.
+
+### 1. Approaches tried
+| File | Approach | ADP |
+|---|---|---|
+| `starting_point.v` | product LZ count + two barrel shifters + separate subnormal path | 145,429 |
+| `design_v1.v`/`v2.v` | pre-normalize subnormal inputs (CLZ+shifter before multiplier), single funnel shift | 140,124 / 121,076 |
+| `design_v3.v` | raw product, shift from exponent only | **FAIL** (fundamentally unsound) |
+| `design_v4.v` | raw product + input-parallel shift control, 12-bit window + conditional 1-bit realign | 101,932 |
+| `design_v5.v` | carry-save exponent/shift control, in-shift sticky accumulation | 101,140 |
+| `design_v6.v` | deep-subnormal bypass ⇒ 4-stage main funnel; parallel dual rounding | 97,945 |
+| `design_v8.v`/`v9.v` | `eas = ea\|eaz`, direct-encoded constants, early output mux selects | 97,388 / 94,860 |
+| `design_v10.v` | explicit Booth radix-4 + Wallace + Kogge-Stone (sign-extension XORs) | 96,343 |
+| **`design_v11.v`** | Booth with **sign-bit trick** + disjoint +1 vector + folded constant K, KS adder | **90,629** |
+
+### 2. Highest-impact optimizations
+- **Removing the product LZ counter and left shifter** (v1→v4): compute the shift amount entirely from *inputs* (`D = E0−16` via CSA, `u_sub`/`u_norm` via CSA with folded constants) so it resolves in parallel with the multiplier. Biggest single win (~140k→102k).
+- **Deep-subnormal bypass** (v6): when `esum≤10` the result exponent is always 0 and the fraction ≤64, handled by a narrow 7-bit shifter. This bounded the main funnel to `u∈[0,15]` → **4 stages instead of 5**.
+- **Booth sign-bit trick** (v11): `~ng` at bit 12+2i, disjoint `cv` of `ng` at bit 2i, constant `K=0x2AB000`. Replacing 23-bit sign-extension XORs with one hot bit per row cut delay 936→912 *and* area.
+- **In-shift sticky accumulation**: OR-reduce only the bits leaving each funnel stage (excluding the new guard bit) — sticky ready ~1 gate after the last stage instead of a 4-level tree.
+- **Early output-mux selects**: `ovf` folded into `expc`/`fracc` so the final 16-bit mux selects on `nanx/infx/deep` only.
+
+### 3. Regressions / failures
+- `design_v3.v`: unsound — with raw significands the shift can be negative and normal-vs-subnormal needs the product's leading position. The fix was the `L = lz+1` per-subnormal-operand accounting in v4.
+- `design_v7.v` (102k): shared 13-bit incrementer + `qnz` masking cost more than saved.
+- Overflow-candidate precompute (96.6k) and the 4-way `expn` mux both regressed — extra mux levels beat the saved compare depth.
+- `target_delay=1200` gave 101k (worse); 500 was best throughout.
+- Repeated off-by-one bugs: subnormal alignment (`lz` vs `lz+1`), funnel bit indices, sticky windows, `K` constant. Each cost an evaluation.
+
+### 4. Lessons / next time
+- **Derive the scaling algebra on paper first** (value = P·2^(E0−50), guard/sticky indices) before writing RTL — most wasted steps were index/off-by-one errors, not synthesis issues.
+- Prefer **pushing work off the multiplier's input path** over shrinking the multiplier; control logic computed in parallel is nearly free in delay.
+- Case-splitting on an *early* input predicate (deep-subnormal) to shrink the main shifter was more valuable than any adder restructuring.
+- Next steps I'd try: fold the `+rnd` incrementers into the funnel's last stage; try Brent-Kung instead of Kogge-Stone (lower area, similar depth at 22 bits); explore a radix-8 Booth (4 rows) to shorten the CSA tree; and re-check `target_delay` around 700–900 ps on v11 specifically.
+
+================================================================================

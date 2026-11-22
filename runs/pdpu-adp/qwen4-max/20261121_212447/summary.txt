@@ -1,0 +1,33 @@
+## Summary
+
+**Final result: PASS, best ADP ≈ 667,000** (baseline `starting_point.v`: 968,045 → ~31% improvement). Best design is the state of **`design_v6.sv`** captured at eval 22 (area 914, delay 730 ps). ⚠️ Note: my last two turns reverted `design_v6.sv` back to that exact 667k formulation after a failed experiment, but I ran out of steps before re-verifying — the next agent should re-evaluate `design_v6.sv` first to confirm it still reproduces 667k.
+
+### 1. Approaches tried / what worked
+Progression (all bit-exact, 5-cycle latency preserved):
+- `starting_point.v` — 968k baseline (upstream booth multipliers, 17 two's-complement negations, 20-bit CSA tree).
+- `design_v1/v2` — direct `*` for 4×4 mantissa multiply; **sign-XOR + popcount(signs)** replacing per-lane negation; rebalanced stages → 925k.
+- `design_v4` — moved XOR/popcount into stage 3 → 870k.
+- `design_v5` — **ternary max tree** + **14-bit CSA tree with popcount correction** `S = (Σ(m^s) + pc − pc·2¹⁴) mod 2²⁰` → 823k.
+- `design_v6` — **stage-3 pre-compression (17→12 rows)** + `csa_flat` (3:2 layers) + `sklansky_add` CPA → 719k; then **cheap saturation compare** (`max ≥ exp+16` with 8-bit sign-extend, 4-bit low subtract instead of 7-bit ripple diff) → **667k**.
+
+### 2. Highest-impact optimizations
+1. Cheap shift-amount computation (kill 17 ripple 7-bit subtractors): −52k ADP in one edit.
+2. 14-bit CSA tree + popcount correction (removes sign-extension flops and ~30% of tree area).
+3. Sign-XOR + popcount instead of 17 negations.
+4. Pre-compressing before pipe3 (fewer registered bits, shallower stage 4).
+5. Direct multiply instead of booth+CSA pairs (−128 flops, −16 adders).
+
+### 3. Regressions / failures
+- `design_v3` (dual pos/neg masked CSA trees): 1213k — doubled tree area, no depth win.
+- `design_v7` (2-level precompression): 734k — overloads stage 3. Also had a real bug: `compressor_3to2` carry is WIDTH+2 bits; truncating to 15 lost a bit (fixed with PW=16).
+- `design_v8` (Sklansky diffs): 740k — prefix adders cost more area than they save at 7 bits.
+- `design_v9` (diff/sat moved to stage 2, register 4-bit amounts): 776–798k — stage 2 becomes critical.
+- Last experiment (register `~(exp+16)` in stage 2, sat via prefix carry-out): **failed correctness**, off-by-one/two's-complement subtleties in the Cout compare. Reverted.
+- `target_delay` sweep (200/350/500/700/1000/2000): **essentially no effect** below ~1000; only 2000 remapped smaller but slower. Don't waste steps on it.
+
+### 4. Lessons / next time
+- Latency is checked only end-to-end, so **stage boundaries are free** — rebalancing logic across the 5 banks was the single biggest lever. Profile the reported worst path each eval and move logic off it.
+- ABC maps XOR chains linearly; the 17-input parity cone dominated early versions. Restructure to avoid wide parity (popcount correction, precompression), not just "faster adders".
+- Small-width arithmetic (<8 bits) is cheaper as plain `+`/`-`; custom prefix adders only paid off at 19 bits.
+- Verify width assumptions of helper modules (the `compressor_3to2` carry width bug cost a cycle).
+- Next steps I'd take: (a) re-confirm `design_v6.sv`; (b) try precompression *before* alignment (compression commutes with right-shift only if you keep dropped bits — needs care, but would cut 17 barrel shifters to ~8); (c) shrink the encoder's 45-bit barrel shifter, which is now a likely secondary critical path.

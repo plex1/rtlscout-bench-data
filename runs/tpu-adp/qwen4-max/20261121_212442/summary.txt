@@ -1,0 +1,35 @@
+## Summary
+
+**Final best: `design_v14_orig.sv` @ `target_delay=350` → ADP 2.135e6 (area 4324, delay 494ps), 6782/6782 checks PASS.** Baseline `starting_point.v` was 4.624e6 → **~2.17× improvement**.
+
+### 1. Approaches tried (chronological, with ADP)
+| File | Idea | ADP |
+|---|---|---|
+| `starting_point.v` | original PE mesh | 4.62M |
+| `design_v2.sv` | direct skew taps (drop 512 `a_east` FFs) + exact-width accumulators `[16,17,17,18,18,18,18,19]`, 19-bit deskew | 3.13M |
+| `design_v3.sv` | radix-4 Booth, load-time `+w/+2w` multiples, `-mag` negation | 3.03M |
+| `design_v7.sv` | Booth with one's-complement XOR + folded correction vector | 2.82M |
+| `design_v8/v9.sv` | precomputed ±w, ±2w / ±w-only + one-hot select | 2.99M / 2.97M |
+| `design_v10.sv` | one-hot Booth selects carried in skew pipeline + carry-save (3:2) product tree, one CPA per PE | 2.72M |
+| **`design_v14_orig.sv`** | **psums travel between rows as (S,C) register pairs — no CPA anywhere in the array cycle path; 8 CPAs only after row 7** | **2.13M** |
+
+### 2. Highest-impact optimizations
+1. **Carry-save psum propagation (v14)** — biggest single win (2.72M → 2.20M, delay 690 → 508ps). Removing all 64 carry-propagate adders from the registered path cut the critical path to mux + 4 CSA levels. Costs ~300 area units in extra C registers but delay drops far more.
+2. **Booth multiples precomputed at weight-load time** — weights are stationary, so `+w/-w` (and `±2w` via free shift) are computed once per load, not per MAC. Removes all per-cycle negation/increment logic.
+3. **Dropping the `a_east` pipeline** — products read directly from skew taps `ask[i][i+j]`; saves 512 flops.
+4. **Exact-width registers** — partial sums need only 16–19 bits, deskew only 19 (vs 32); ~1800 flops saved.
+5. **One-hot Booth decode shared per row** in the skew pipeline (decode once, 8 columns reuse).
+
+### 3. Regressions / failures
+- **Making row 0 combinational** (v1) broke cycle accuracy twice: it removes a pipeline stage, and during `w_valid` the original row-0 psum register *holds* its old value rather than recomputing with new weights. Keep all 8 rows registered.
+- **Signed-width bugs**: narrowing intermediate tree wires to 16 bits overflowed on ±128×±128 pair sums (±32768). Also can't sign-extend CSA sum/carry vectors — they aren't two's-complement values (v11 FAIL).
+- **Booth correction placement**: the `+1` per negated group belongs at bit `2g`, not packed contiguously; and a fixed `+16` constant is wrong (only *negated* groups contribute). Two separate FAILs (v4/v5/v6).
+- `use` is a Verilog reserved word (lint fail).
+- v15 (merged shift into AND-OR terms) traded 475ps delay for +320 area — net worse. v12/v13/v16 all landed ~2.2–2.8M, no better than v14.
+
+### 4. Lessons / next time
+- Go straight to **carry-save psums + load-time Booth multiples**; that combination is the structural lever, worth ~2× on its own. Everything else was incremental.
+- Write a tiny local Booth/CSA self-check (exhaustive 256×256 products) before spending eval steps — I burned ~8 evaluations on arithmetic width/correction bugs that a 10-line checker would catch instantly.
+- `target_delay=350` was mildly better than 500 for the CSA design (near-critical path gets faster cells cheaply); 200 gave identical results — don't sweep further.
+- Note: identical file+target gave 2.197M and 2.135M on two runs, so **synthesis has ~3% run-to-run variance**; don't chase differences smaller than that.
+- Unexplored: narrowing the C registers (carries have limited range per row), and merging the row-7 resolve CPA into the deskew stage to shave the output path.
