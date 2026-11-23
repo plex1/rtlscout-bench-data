@@ -1,0 +1,34 @@
+## Session Summary — fp_mul_e5f10 (best ADP **103205**, `v7_dual.v`, PASS 18.87M/18.87M)
+
+Baseline `starting_point.v`: ADP 145429 (area 108.7, delay 1338ps). Final: **−29%**.
+
+### 1. Approaches tried (files, ADP, status)
+| File | Idea | ADP |
+|---|---|---|
+| `starting_point.v` | baseline (2 shifters + LZC loop) | 145429 PASS |
+| `v1_unified.v` | one sticky barrel, `t=max(p,36−E)` | 138264 PASS |
+| `v2b_5stage.v` | 5-stage barrel + E≤4 special case | 150708 PASS |
+| `v3_prenorm.v` | **pre-normalize subnormal inputs** → product MSB always bit20/21 | 118922 PASS |
+| `v4_csa.v` | direct-normalize + explicit CSA tree | 120889 PASS |
+| `v5_lzc_inc.v` | LZC normalize + `*` + prefix incrementer | 112208 PASS (later overwritten with CSA variant, 115861) |
+| **`v7_dual.v`** | v5 + **dual conditional round results + candidate table** | **103205 PASS** ← best |
+| `v8_booth.v` | Booth radix-4, 6 rows | 106186 PASS (best area 87.8, delay 1210) |
+| `v9_decomp.v` | hidden-bit split (10×10 Booth + cross terms) | 111712 PASS |
+
+### 2. Highest-impact optimizations
+- **Pre-normalizing subnormal operands** (v3): leading one always at product bit 20/21, so the shift amount becomes purely exponent-derived (`t = normal ? prod[21] : 36−S'` low bits). Removes post-multiply LZC *and* the shift-amount adder from the critical path; barrel drops to 4 stages with the single late select (`prod[21]`) placed **last**. −16% alone.
+- **Dual conditional rounding** (v7): compute `mr0=h` and `mr1=h+1` in parallel with a prefix-AND tree (`carry = &h`), so `round_up` only drives a late 2:1 mux into a precomputed 4-entry candidate table `{exp,frac}` indexed by `(carry11, prod[21])`. Cut the post-product tail from ~300ps to ~190ps. −8%.
+- **Sticky-capturing barrel**: per-stage `k |= sel & (|shifted_out)` replaces the baseline's 22-bit OR-prefix `below[]` array plus indexed bit muxes. Big area win.
+- Early special-case override (`nan/inf/zero/tiny` with `S'≤4`) computed off the exponent path, muxed at the output — keeps classification off the critical path.
+
+### 3. Regressions / dead ends
+- **Explicit CSA/Wallace trees never beat `m_a * m_b`** (v4, v5-CSA, v9). Yosys' `*` mapping is competitive; hand-written trees added area and XOR depth.
+- **Booth radix-4** (v8) gave the *smallest area* (87.8) but slower decode/CSA path → net worse ADP than v7. Costly to debug (4 evals): sign-extension needs **add** not OR/XOR (neg bits folded into the constant row `−Σ2^(2g+12)`), and the top group must be decoded as non-negative.
+- **`target_delay` sweeps are useless here** — identical netlist at 500 and 1200. RTL structure is the only lever.
+- **Special-casing small exponents** (v2) hurt: extra output mux + comparators outweighed one barrel stage.
+- Two bit-width typo bugs (`{s_y,15'b0,tiny}` should be `14'b0`) cost 3 evals — identical failure counts across runs were *not* a cache issue, just the same real bug.
+
+### 4. Lessons / next time
+- Always hand-check concatenation widths and constants (`22'h2AB000`-style folded Booth constants) with one worked example **before** spending an eval; ~8 of 20 evals went to arithmetic typos, not ideas.
+- Get the **architecture** win first (pre-normalization decoupling), then micro-optimize the tail; don't rewrite the multiplier — trust `*`.
+- Promising unexplored next steps: combine v8's smaller Booth area with v7's tail *and* a shallower final adder; try Kogge-Stone/Brent-Kung vs the current Sklansky prefix; move `kA=|prod[15:0]` onto the CSA sum/carry pair (OR of two rows) to shorten the sticky path; shrink the barrel to the ~13 bits actually consumed.

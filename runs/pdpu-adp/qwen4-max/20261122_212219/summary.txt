@@ -1,0 +1,33 @@
+## Session Summary
+
+**Best design: `design_v10.v`** (with `pdpu_lib.vh` include) — ADP **668,522** (area 921.7, delay 725.3 ps) vs. baseline `starting_point.v` at 968,045 — a **31% improvement**, 100% bit-exact (0/1,999,992 failures).
+
+### 1. Approaches tried
+Explored 18 variants sweeping pipeline cut placement, arithmetic structures, and synthesis targets:
+- v1–v3: XOR-complement trick + popcount correction, direct `*` multipliers, prefix adders/negates
+- v4: 4-ary max tree (`max4`/`max2`), multiply moved into S1, CSA split S3/S4 — first big win (691k)
+- v5–v9: CSA rebalancing, diff/clamp moved to S2, dual-adder negate
+- **v10 (best)**: v4 with the abs-negate moved out of S4 into S5; S4 ends at the raw KS sum
+- v11–v18: fanout replication, per-lane max/subtract, encoder split, parallel low-bit shift, behavioral adder, target_delay sweep (400/450/500/700/800/2000)
+
+### 2. Highest-impact optimizations
+1. **XOR + popcount instead of 17 per-lane 20-bit conditional negates** — replaced ~17 ripple-carry negators with one XOR layer plus a 17-bit popcount fed as an 18th CSA operand. Exact mod 2^20. Biggest area *and* delay win.
+2. **Direct 4×4 `*` instead of Booth multipliers** — operands are only 4 bits; Booth+CSA was pure overhead. Also let me register 8-bit products instead of sum/carry pairs (fewer flops).
+3. **4-ary max tree** (17→5→2→1, 3 levels vs 5 binary levels) with parallel GE flags — cut ~150 ps off the exponent path.
+4. **Moving the abs-negate from S4 into S5** (v4→v10) — the single best rebalance, −23k ADP.
+5. **Prefix-OR negate / prefix-AND increment** in decoder, abs, and encoder — replaced ripple chains with log-depth.
+
+### 3. Regressions / failures
+- **`ks_adder_p2` (constant-2 injection) was functionally wrong** — v5/v7 failed identically (149,571 errors). Behavioral `~a + ~b + 2` passed, confirming the bug was in my prefix init at bit 1. **Do not reuse `ks_adder_p2` in `pdpu_lib.vh`** — it's still there and broken. `ks_sub` (inject at bit 0) is correct and verified.
+- Moving diff/clamp into S2 (v6/v9, 820k): S2 became max-tree + subtractor + clamp ≈ 917 ps.
+- Removing all CSA from S3 (v12, 717k) or moving one level to S4 (v8/v14, ~710–728k): S3's diff-subtractor ripple already dominates.
+- Max-register fanout replication (v14) — no help, added area.
+- Parallel low-3-bit shift + clamp-forces-zero (v17, 713k) — clever but increased max fanout, net loss.
+- Encoder front/back split (v15, 695k) — pushed S5 over budget.
+- `target_delay` sweep: **500 (default) was optimal**; 400/450/700/800/2000 all worse.
+
+### 4. Lessons / next time
+- **Measure before restructuring.** I spent several turns on analytically-appealing rebalances that regressed. The eval's timing-path report is the ground truth; use it to pick *which* stage to attack rather than guessing.
+- **Unit-test custom arithmetic blocks first.** I wrote `test_ks.v` but never got it evaluated (no standalone sim tool). Two full evals were burned on the same `ks_adder_p2` bug. Better: only introduce constant-injection variants after validating against a behavioral `+` in the same design.
+- **Fanout matters as much as logic depth** on ASAP7 — the `pipe2_rg_exp_max` net (17 loads) contributed ~120 ps of pure buffering. Explicit replication didn't help because Yosys re-merged it; a structural fix (e.g. distributing the max computation) would be needed.
+- **What I'd try next**: (a) Brent-Kung instead of Kogge-Stone for the 20-bit final add (fewer cells, similar depth at W=20); (b) Sklansky-style max tree with shared prefix nodes rather than independent `>=` comparators in `max4`; (c) reduce the 18-operand CSA to 17 by folding popcount into the sign-extension bits (currently 6 high bits per lane are just sign replicas — a column-wise compressor could exploit that sparsity for real area savings).

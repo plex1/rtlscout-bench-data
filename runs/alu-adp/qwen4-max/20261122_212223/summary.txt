@@ -1,0 +1,25 @@
+## Session Summary
+
+### Final state / important warning
+**`starting_point.sv` currently FAILS** — my last edit (shuffle/pack rewrite, step 56–59) broke SHUF2. The best passing design (cost **526298.97**, area 404.36, delay 1301.6 ps) is the state at eval 12/55. **To recover it: revert only the `pack_result` block back to the original upstream `shuffle_*` two-stage byte-mux network** (delete my `always_comb` computing `pack_result`/`pk_src`/`pk_lane8`/`pk_lane16` and restore the original declarations + `shuffle_reg_sel`/`shuffle_byte_sel`/`shuffle_r0`/`shuffle_r1`/`shuffle_through` logic). Everything else in the file is the good config.
+
+### What worked (kept in best design)
+1. **`skl_add` (Sklansky prefix, W=37)** replacing the 36-bit SIMD `adder_in_a+adder_in_b` ripple adder.
+2. **`skl_runadd`** — biggest single win (645k→598k). The rounding addend is always a *contiguous run of ones*, so `sum+round` is computed with OR/AND prefix networks instead of a second 32-bit carry-propagate adder: `above = ~(r|(r-1))`, `u=s&r`, `w=s|~above`, `carry = prefixOR(u) & prefixAND(w)` shifted by 1, `y=s^r^carry`.
+3. **Unified 5-stage SIMD barrel shifter** replacing three parallel `>>>` banks + mode mux (598k→585k). Per-bit `st_en[l][k]` (lane's amount bit) and `st_rng[l][k]` (in-lane range) are separate; disabled stage must **pass data through**, not emit fill.
+4. **Divider: one shared adder for datapath + comparator** (585k→526k). `div_add_b = PmSel?AddMux:~AddMux`, `cin=~PmSel`; then `ABComp = ((cout^CompInv) | ~|AddOut) & ((|AReg)|OpBIsZero)` replaces the separate `==`/`>` comparators.
+
+### What failed / regressed
+- **`skl_add` cin bug**: `P[M][W-2:0] & cin` zero-extends `cin`; must be `& {(W-1){cin}}`. Cost ~10 evals to find.
+- **Single-network run-add** (AND-prefix + "started" mask): wrong — inside the run the carry *regenerates* at `s=1` bits (OR semantics), so two networks are required.
+- **Radix-4 (3-level) prefix** indexing: my `j` formula skipped coverage → wrong results. Standard 5-level Sklansky is correct.
+- **Sign-fill OR-ed after the barrel**: +62 ps, worse ADP. Keep fill inside the chain.
+- **Ripple (`+`) divider adder**: same area, +83 ps. Prefix version is better.
+- **Prefix-OR built from `|r[q:0]` reductions** for `above`: +33 ps vs `~(r|(r-1))`.
+- **`target_delay` is a no-op here** (100/500/2000 gave identical structure). Don't spend steps on it.
+- **Shuffle rewrite**: I followed the spec prose (`b.B[k][2] ? a : c`) but the RTL uses `shuffle_reg_sel = ~b[2]` to select `r1 = operand_c_i` — i.e. **inverted** vs the prose. Trust the RTL.
+
+### Lessons / next time
+- Snapshot each passing config to a distinct filename (`v1_prefix.sv`, `v2_runadd.sv`, …) so a broken experiment is one file-copy from recovery instead of a manual revert.
+- Derive replacements from the *reference RTL*, not the spec text; the two disagree on SHUF2 polarity.
+- Untested ideas worth trying next: replace `cv32e40p_ff_one`'s 32-entry index-mux tree with a priority-encoder + `ff_input` sharing; share the `bmask` shifter with the main barrel; merge `result_minmax`/`clip_result` muxes; drop the redundant `operand_b_eq` mux (`is_equal_clip`).

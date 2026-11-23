@@ -1,0 +1,36 @@
+# Summary: jpeg_idct_2d optimization (final best: **3.745e6** ADP, `design_v4.sv`)
+
+## 1. Approaches tried
+
+| File | Approach | ADP | Status |
+|---|---|---|---|
+| `starting_point.v` | Original core_jpeg (5 shared 32×32 mults ×2 passes, 4× 32×32 RAMs) | ~baseline | PASS |
+| `design.sv` | Full rewrite: parallel CSD mults, single 64×20 transpose, 64×18 out bank | 11.84M | PASS |
+| `design_v2.sv` | + row-banked transpose (8 banks × 8 words → 8:1 muxes) | 7.12M | PASS |
+| `design_v3.sv` | + replicated per-bank counters, one-hot row AND-OR output mux | 4.20M | PASS |
+| **`design_v4.sv`** | **+ registered transpose-read stage** | **3.745M** | **PASS (best)** |
+| `design_v5.sv` | v4 + explicit CSA-tree multipliers | 3.92M | PASS (regression) |
+| `design_v6.sv` | 2-stage pipelined `cmul` module (group regs + CSA) | — | FAIL (23 errs) |
+| `design_v7.sv` | v4 + pre-registered `a0±a4` in transpose stage | — | **not evaluated** |
+
+## 2. Highest-impact optimizations
+
+1. **Algorithmic restructure (biggest win).** All 8 coefficients of a row arrive by beat 1 (even lanes @idx0, odd @idx1), so the original's 8-beat time-multiplexing of 5 generic multipliers is unnecessary. Replaced with fully-parallel **constant shift-add multipliers**, eliminating both 32×32 barrel multipliers and their operand-mux banks.
+2. **Bit-width narrowing.** x-pass outputs provably fit in 20 bits, y-pass in 18 → transpose RAM 32→20 bits, output bank →18 bits. Large area cut with zero behavioral change (mod-2^32 semantics preserved where needed).
+3. **Single-buffering.** Since inter-block gap ≥2 cycles and the column pass reads 8 columns in 8 consecutive cycles right after the block completes, the double-buffered corner-turn collapses to **one** 64-word buffer. Same for the output bank.
+4. **Fanout reduction via counter replication (4.20M ← 7.12M).** The single largest *delay* lever: a shared read-address flop drove a 64:1×18 mux, giving a ~1300 ps clk→Q. Replicating `cc0..cc7` / `oc0..oc7` per bank + a one-hot row AND-OR mux dropped delay 1915→1117 ps.
+5. **Pipelining the transpose read mux (3.745M ← 4.20M).** Registering mux output before the multiplies cut delay to 984 ps for only ~1% area.
+
+## 3. What didn't work
+
+- **Explicit CSA trees (`design_v5.sv`)**: +5% ADP. Yosys already restructures adder trees well; hand-written CSA adds area without delay benefit.
+- **2-stage `cmul` (`design_v6.sv`)**: functionally broken (23 errors). Root cause: per-constant group decompositions with `~x + k` correction terms — I mis-derived the constants for C3/C4 and never validated them independently. **Lesson: verify constant decompositions in Python/model before RTL.** Also the pipeline-depth change required re-timing every strobe (`v*`, `s*`), which is error-prone.
+- **`target_delay` sweeps** (400/500/700/1000/1200/1500/2500): essentially no effect on v4; 500 was already optimal. RTL structure was the real lever, as the guidance suggested.
+- **Early addressing bugs** cost ~8 evals: `rc` incrementing at beat0 instead of at write-enable; transposed-vs-row-major storage orientation; 8-entry instead of 64-entry output bank.
+
+## 4. Lessons / next time
+
+- **Validate addressing/orientation with a tiny directed test first.** The transpose-orientation and `rc`-timing bugs each burned 2–3 evaluations. A quick local Verilator run on 3 blocks would have caught them in one step.
+- **Bank + replicate early.** Decomposing every behavioral memory into per-consumer banks with private address counters is the single most reusable trick for this flow (no RAM macros → mux/fanout dominated).
+- **Untried, promising next step: `design_v7.sv`.** It moves the `a0±a4` pre-add into the transpose-read register (free — same stage, no strobe changes), removing an adder from the critical `mC4` path. The v4 critical path was exactly `a5 → co7` / `a4 → ce6` through the multiply. **Evaluate v7 first**; if it passes it should beat 3.745M.
+- Other unexplored ideas: share the row and column datapaths (they're identical except widths/shifts) — would roughly halve arithmetic area at the cost of scheduling complexity; and narrow the column engine's internal registers (currently all 32-bit, but most intermediates fit in ~30 bits).

@@ -1,0 +1,31 @@
+## Summary
+
+**Final: `design_v14.sv` @ target_delay=300 — PASS 6782/6782, cost 2.097e6** (baseline `starting_point.v`: 4.624e6 → **2.2× better**).
+
+### 1. Approaches tried
+| File | Idea | Cost |
+|---|---|---|
+| `design_v1.sv` | per-row accumulator widths (16→19b vs 32b), no adder in row 0, narrow deskew, reset-free datapath | 3.09M |
+| `design_v4.sv` | unsigned mul + sign correction | 3.40M (worse) |
+| `design_v5/v6.sv` | Booth radix-4, then explicit CSA tree | 2.83M / 2.71M |
+| `design_v8.sv` | one-hot Booth decode **before** input skew (16b selects travel the mesh) | 2.66M |
+| `design_v10.sv` | weight multiples {w,2w,~w,~2w} precomputed **at the load input**, 40b shifted down the column | 2.60M |
+| `design_v11.sv` | **carry-save psums** (two regs/PE, zero CPA inside array; one 19b adder per column at output) | 2.45M |
+| **`design_v14.sv`** | v11 + v10's precomputed weight multiples | **2.10M** @td=300 |
+
+### 2. Highest-impact optimizations
+1. **Carry-save partial sums** (v11): removing the carry-propagate adder from all 64 PEs cut delay 653→505ps. Legal because mod-2^19 arithmetic is exact and true results fit 19 signed bits; the redundant pair is de-skewed together and resolved by 8 output adders.
+2. **Booth radix-4 with pre-decoded one-hot selects and precomputed weight multiples**: moves all decode/negate logic off the PE critical path — the PE becomes AND-OR mux + CSA only.
+3. **Per-row minimal widths + reset-free datapath** (v1): zeros injected while `a_valid` low flush garbage ≥8 cycles before the first checked output, so only `vpipe` needs reset. Big area win.
+4. **Lower `target_delay`** (500→300): monotonic improvement here (2.45→2.24→2.10M); the mapper buys delay cheaply.
+
+### 3. Failures / regressions
+- **Free-running (enable-free) pipelines** (`design_v2/v3`): stalls must freeze accumulators; retiming via a stall counter broke cycle accuracy. Abandoned.
+- **Narrowing carry-save rows** (`design_v13`, many attempts): redundant pairs have *transient* magnitudes far above the final bound (each partial term is ±2^14 and carries are unbounded until the final CPA), so per-row widths that work for a resolved accumulator overflow in carry-save form. Only full 19b everywhere passed. This cost ~8 steps.
+- Sign-extension bugs: `prod[W-1:0]` with W>16 reads out-of-range zeros (must use `W'($signed(...))`); shifting *after* truncating a multiple loses sign bits.
+- Unsigned-multiply + correction (v4) and XOR-folded mux + 4:2 compressor (v9) both slightly worse than plain signed / plain CSA.
+
+### 4. Lessons / next time
+- Establish the **carry-save + precomputed-operand** architecture early; it dominates. Don't spend steps on multiplier algebra variants — Yosys/ABC already remaps them similarly.
+- Carry-save width bounds must be derived from **transient**, not final, values (or just use PMAX everywhere and spend the steps elsewhere).
+- Untapped ideas for the next agent: (a) reduce the 40b weight shift bus (store only 8b `w` and regenerate multiples combinationally *only in row 0*, where the path is short); (b) trim `aq` from 16 one-hot bits to ~12 (encode zero-group implicitly); (c) merge `hots` into the CSA earlier; (d) try target_delay 200 and 150 on v14 — the trend was still improving at 300.

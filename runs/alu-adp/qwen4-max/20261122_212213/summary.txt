@@ -1,0 +1,31 @@
+## Session Summary — CV32E40P ALU (ADP optimization)
+
+**Baseline → best:** `starting_point.sv` 645,629 ADP (area 441.5, delay 1462 ps) → **461,208 ADP** (area 386.9, delay 1192 ps), a **28.5% reduction**, 0/1,028,192 check failures.
+
+### ⚠️ Important file state
+`design.sv` currently contains the **last, failing edit** (ABS negation moved to the b-input). To recover the best passing design, revert that one block to:
+```systemverilog
+assign adder_op_a = (operator_i == ALU_ABS) ? operand_a_neg :
+                    (is_subrot_i ? {operand_b_i[15:0], operand_a_i[31:16]} : operand_a_i);
+assign adder_op_b = adder_op_b_negate ? (is_subrot_i ? ~{operand_a_i[15:0], operand_b_i[31:16]}
+                    : operand_b_neg) : operand_b_i;
+```
+That exact configuration was verified PASS at 461,207.59 (eval at step 58). `v3.sv` is an empty stub — ignore/delete.
+
+### What worked (all kept in the best design)
+1. **Divider comparator folded into the adder** (biggest single win, ~102k ADP): replaced the separate 32-bit `==`/`>` comparators with the carry-out and nonzero-sum of the existing `A-B` subtractor (`Ge = carry`, `Gt = carry & |sum`). FSM/cycle count untouched.
+2. **BEXT sign bit computed directly from `operand_a`** at index `b[4:0]+bmask_a` instead of indexing the shifter output — removed a 32:1 mux off the deepest path (~200 ps).
+3. **Merged mask datapath** for BCLR/BSET/BEXT/BEXTU/BINS into one `(bmask & hi) | (~bmask & lo)` with muxed sources.
+4. **Unified 5-stage SIMD barrel shifter** replacing the replicated 32/16/8-bit `>>>` operators (area 432→387). Key details: per-byte stage-control vectors, lane-boundary "tail" test is `&p[hi:s]` (all upper bits within lane set), fill bits = per-lane sign, ROR handled by modulo-32 source indexing.
+5. `~|operand_a` instead of `cnt_result==0` for the divide-by-zero flag; `$countones` for popcount.
+
+### What failed / regressed
+- **One-hot AND-OR result mux** (484k) and **casez grouped mux** (495k, also fails the X/Z lint rule — never use `casez`/`?` literals here). The plain `unique case` with full opcode constants is best; Yosys maps it well.
+- **Cheap bit-slice opcode decodes** (`operator_i[6:3]==4'b0011`, etc.) fed into the datapath: consistently *worse* (486–508k). The synthesizer already extracts good shared decodes from `==` comparisons; hand-rolled slices added logic and lengthened paths. Keep `==` forms except `shift_use_round`, where the slice form was part of the best config.
+- Zero-filling `shuffle_r0_in` breaks INS (it reads replicated bytes 2/3) — replication is required.
+- Moving ABS negation to the b-side breaks ABS (carry-in structure differs); not worth pursuing.
+- `target_delay` (500 vs 1000) produced an **identical netlist** — not a useful knob for this design.
+
+### Lessons / next steps
+- Measure one change at a time; several "obvious" RTL simplifications regressed because ABC re-optimizes decode logic globally. Save a copy of each *passing* variant (`cp design.sv best_461k.sv`) before experimenting — I lost the exact best file to a final edit.
+- Untried ideas with headroom: restructure the 36-bit lane-partitioned adder + separate round adder into a single carry-select/CSA form (the adder→round→shifter chain is still the critical path); share the `ff_one` tree between FF1/FL1/CLB/div-shift more aggressively; replace the two 4-byte shuffle mux banks with a single 8:1 byte crossbar; try a Brent-Kung vs. Sklansky prefix structure for the main adder.

@@ -1,0 +1,37 @@
+## Session Summary
+
+**Final result: PASS, ADP = 2,577,341** (baseline `starting_point.v`: 4,624,409 → **44% reduction**)
+
+### 1. Approaches tried & best design
+
+| File | Idea | ADP | Verdict |
+|---|---|---|---|
+| `starting_point.v` | original logikbench mesh | 4.62M | baseline |
+| `design_v1.sv` | minimal psum widths (16/17/18/19b), 19b de-skew, reset only on valid pipe | 3.19M | ✅ big win |
+| `design_v2.sv` | v1 + radix-4 Booth mux multipliers | 2.59M | ✅ |
+| **`design_v7.sv`** | v2 + balanced product tree, psum added **last** | **2.577M** | ✅ **BEST — submit this** |
+| `design_v9.sv` | v7 minus guard bit (mod-2^PW) | 2.577M | ✅ identical (ABC optimizes the guard bit away) |
+| `design_v3.sv` | AND-OR pp gen, decode in PE | 2.68M | ✗ |
+| `design_v4.sv` | Booth-decode weights at load, shift decode south | 2.75M | ✗ |
+| `design_v5/v8.sv` | Booth-decode activations in skew chain, shift decode east | 2.63M / 2.64M | ✗ |
+| `design_v6/v10.sv` | explicit carry-save + Sklansky prefix adder | 2.67M / 2.69M | ✗ |
+| `design_v11.sv` | radix-8 Booth (3 pp, 3w precomputed) | never passed | ✗ abandoned |
+
+### 2. Highest-impact optimizations
+1. **Right-sizing partial sums** (v1): sum of k 8×8 signed products needs only ⌈log2(k·16384)⌉+1 bits — 16/17/18/19 instead of 32. Also shrinks the de-skew shift registers to 19 bits with sign-extension at the output. This alone cut ADP 31%.
+2. **Reset removal from the datapath**: `rst` only needs to clear `vpipe`. Data flushes deterministically before the first `c_valid`, so all PE/skew/de-skew flops become reset-free → cheaper cells.
+3. **Radix-4 Booth multiplier** replacing `*`: Yosys's default shift-add array is poor; Booth halves partial-product count (v2).
+4. **Arrival-time-aware adder tree** (v7): `((e0+e1)+(e2+e3)) + psum` — psum arrives latest from the PE above, so it belongs in the final stage. Small but real gain over the flat/left-assoc form.
+
+### 3. What didn't work
+- **Moving Booth decode off the critical path** (v4/v5/v8): sounds ideal (decode becomes registered constants) but costs 12–15 bits of shift register instead of 8 across ~92 pipeline flops, and the AND/OR mask + XOR fanin is not faster than the mux form. Area grew more than delay shrank.
+- **Hand-built carry-save / Sklansky prefix adders** (v6/v10): ABC re-maps and re-optimizes them anyway, and the explicit structure constrains it. Always worse than plain `+`.
+- **`target_delay` sweeps**: 200 ps → identical netlist to 500; 800 ps → worse (2.81M). RTL structure is the real lever here.
+- **Radix-8 Booth** (v11): burned ~12 steps on decode-minterm bugs. The 5-bit `{neg,m4,m3,m2,m1}` decode for `d = -4s3+2s2+s1+s0` is subtle: `m1 = (s1^s0)&~(s3^s2)`, `m2 = ~(s1^s0)&(s2^s1)`, `m3 = (s1^s0)&(s3^s2)`, `m4`/`neg` need the all-ones/all-zeros special cases, and the 3w multiplicand needs proper 11-bit sign extension.
+
+### 4. Lessons / next time
+- **Width analysis first, arithmetic second.** The biggest, safest win was pure bit-width reasoning, not clever arithmetic.
+- **Don't fight ABC.** Explicit CSA trees and prefix adders lost to `+` every time in this flow.
+- **Debug Booth decode with a standalone exhaustive testbench** (all 256×256 products) instead of the cycle-accurate system TB — v11's failures were all local decode bugs that a 10-line unit test would have caught in one step.
+- **Verilator gotchas hit repeatedly**: no part-select of an expression (`(a+b)[N:0]`), and no zero-count replication (`{(PW-17){x}}` when PW=17). Use a wide intermediate wire then truncate.
+- **Unexplored, worth trying next**: since `design_v9` ties `v7` exactly, the guard bit is free — so focus on the *multiplier* itself. A shared-per-column precomputed `{w, 2w, 3w, 4w}` table with radix-8, or reducing the number of distinct PE variants so ABC shares more logic, are the remaining levers. Also worth testing: only resetting `vpipe` but adding `en`-gating to the de-skew chain to allow clock-gating-friendly mapping.
