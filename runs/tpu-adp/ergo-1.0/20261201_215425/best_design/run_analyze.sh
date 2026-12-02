@@ -1,0 +1,1 @@
+python3 analyze.py | head -150

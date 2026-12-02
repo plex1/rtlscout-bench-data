@@ -1,0 +1,1 @@
+cp design.sv design_orig.sv && python3 patch.py && grep -c 'cs_add' design.sv

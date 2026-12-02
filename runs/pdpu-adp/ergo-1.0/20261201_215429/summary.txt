@@ -1,0 +1,28 @@
+## Summary
+
+**Result:** PASS (0/1,999,992 mismatches), best `area_delay_product` **734,824** in `starting_point.v`, down from 968,045 baseline (~24% reduction; delay 910→751 ps, area 1063→978).
+
+### 1. Approaches tried / what worked best
+Started from the provided pipelined SystemVerilog in `starting_point.v`, verified it, then applied a series of semantics-preserving rewrites checked after every change with `run_evaluation`. The best version kept the 5-stage pipeline intact and optimized the logic inside stages.
+
+### 2. Highest-impact optimizations
+- **Replaced the 4×4 radix-4 Booth/CSA mantissa multipliers with plain `*`** (ADP 968k→908k). The generic Booth/Wallace machinery was far too heavy for 4-bit operands.
+- **Folded per-operand two's-complement negation into the accumulator CSA tree** (908k→882k): use `~x` per operand and add one popcount-of-signs correction operand, eliminating 17 wide carry-propagate negators from the alignment stage.
+- **Moved one max-tree level ahead of pipe1** (882k→820k): register 9 pairwise maxima, leaving a 4-level instead of 5-level comparator tree in stage 2.
+- **Replaced the accumulator's recursive 4:2 compressor tree with a Wallace 3:2 tree**, removing horizontal carry chains (820k→779k).
+- **Merged rounding and sign negation in the posit encoder** into one 15-bit add via carry-in (`round_value ^ sign_i`) (779k→735k).
+- Minor: simplified `mantissa_norm` exponent adjust to a single `6-lzc` expression (kept) and balanced the final exponent add (reverted to original placement for best cost).
+
+### 3. What didn't work / regressed
+- **Carry-select adder** for the final sum (740k): Yosys already maps `+` comparably.
+- **Kogge-Stone prefix adder** for final sum and encoder magnitude (776k): larger and slower after mapping.
+- **Moving a CSA level before pipe3** to shorten stage 4: overloaded stage 2→3 (897k), since barrel shift + XOR + FA no longer fit.
+- **Two max-tree levels before pipe1** (878k): stage 1 became the bottleneck.
+- **Shared-propagate full adders in the Wallace tree** (791k vs 735k): synthesis produced a worse structure.
+- Conclusion: at these widths with this flow, plain operators plus good stage balancing beat hand-built arithmetic structures.
+
+### 4. Lessons learned
+- Move work across existing pipeline registers (max-tree, negation folding) rather than changing adder architectures; register retiming is the cheapest delay lever here.
+- Small-operand specialization (plain `*` vs Booth) gives easy area wins.
+- Every structural change must be re-evaluated: several "obvious" improvements regressed because the critical path simply moved to another stage.
+- Next time I'd profile all five stage delays first (e.g., local synthesis reports) to target the true bottleneck directly, and explore bit-width trimming of the 20-bit alignment datapath, which I did not fully attempt.

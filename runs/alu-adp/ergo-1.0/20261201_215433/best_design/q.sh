@@ -1,0 +1,1 @@
+which yosys verilator 2>&1; yosys -V 2>&1 | head -2; verilator --version 2>&1 | head -2; ls /usr/local/bin 2>/dev/null | head

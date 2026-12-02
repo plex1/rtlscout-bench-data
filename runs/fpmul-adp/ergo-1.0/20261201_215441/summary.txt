@@ -1,0 +1,23 @@
+## Summary
+
+### 1. Approaches tried and best result
+- **Baseline (`starting_point.v`)** — the provided unpack/multiply/normalize/round implementation passed all 18.9M vectors with cost **145429.23** (area 108.69, delay 1337.97 ps). This remained the best result of the session.
+- **v1 (`fp_mul_v1.v`)**: normalized subnormal *inputs* first (10-bit LZC + 11-bit shifter) so the 22-bit product has its leading bit only at position 20/21, eliminating the 22-bit LZC and bidirectional barrel shifter. Passed simulation but failed lint (`casez` with `?` literals) and was slightly worse (148897).
+- **v2 (`fp_mul_v2.v`)**: fixed lint (boolean LZC), unified normal/subnormal rounding through one shared 12-bit right-shifter with jam. Passed all checks but was slower (1618 ps) — the LZC → exponent-adder chain became the critical path.
+- **v3–v6 (`fp_mul_v3.v` … `fp_mul_v6.v`)**: progressively restructured exponent logic (single carry-save `exp_nc = A+B+p_top−15`), narrower 11-bit subnormal window shifter, and parallel rounding incrementer. These never reached a passing evaluation before the step budget ran out; v6's final fix (below) is unverified.
+
+### 2. Optimizations with most impact
+The intended high-leverage changes were structural: replace the 22-bit leading-zero counter + bidirectional shifter + separate subnormal barrel shifter with input normalization, a 1-bit product normalization, and one shared right-shift/round path. However, **none of these produced a verified improvement** in this session, so the baseline's cost is still the one to beat.
+
+### 3. What didn't work / regressions
+- The dominant failure mode was **my own RTL bugs**, not the architecture:
+  - `casez` with `?` literals fails the X/Z lint even though simulation passes.
+  - Repeated exponent-constant inconsistencies (`A = -lz` vs `1-lz`, `K = p_top−15` vs `p_top−1`, shift `26-A-B` vs `28-A-B`) caused several 3M–17M-vector failures. Always re-derive all constants from one convention (`A = E+15`).
+  - A **silent width bug**: `{fa1[7:0],2'b0}` and `{fa2[5:0],4'b0}` are 10 bits, truncating bits 8 and 6 in the 11-bit normalization shifter. This is the last fix applied to `fp_mul_v6.v` (untested) — the same bug exists in `fp_mul_v4.v` and `fp_mul_v5.v`.
+- Exponent restructuring made delay *worse* (v2: 1618 ps vs baseline 1338 ps) because the LZC→shifter→adder chain lengthened the critical path.
+
+### 4. Lessons learned
+- Get a **local fast testbench** (iverilog/verilator with a vector file from a Python golden model) before iterating on RTL. I wasted many evaluation steps discovering bugs that a 1-minute local sim would have caught.
+- Fix **all copies** of a buggy pattern at once; I fixed the 10-bit truncation in the `a` path but only later noticed it in the `b` path.
+- For this metric, the multiplier dominates; a 22-bit barrel shifter is not necessarily the worst structure after synthesis. Verify each structural change with a full evaluation before building further optimizations on it.
+- The baseline's cost (145429.23) is the number to beat; a fully verified v6-style design (unified exponent + shared shifter) is the most promising next step.

@@ -1,0 +1,27 @@
+## Summary
+
+**Result:** PASS (0 errors on all 1,999,992 checks), best `area_delay_product` = **729,005** in `starting_point.v` — down from 968,045 baseline (−25%). The design kept 5-cycle latency and exact bit-compatibility, including the ALIGN_WIDTH=14 truncation and NaR behavior.
+
+### What worked best (cumulative effect)
+1. **Replaced the 4×4 radix-4 Booth multiplier with plain `*` and stored only the finished 8-bit product** instead of sum+carry pairs. Exact for 4-bit unsigned mantissas; halved the pipe2 multiply flops and removed logic. (968k → 907k)
+2. **Removed 17 per-lane 20-bit carry-propagate negates in the alignment stage.** Used `Σ ±mag = Σ (mag XOR sign) + popcount(signs)` mod 2²⁰, so each lane becomes XORs plus one correction operand. This was the biggest single win. (→ 818k)
+3. **Parallel-prefix comparator** (sign-bit flip + suffix-AND greater-than) in place of the ripple signed compare in the max tree. (→ 800k)
+4. **Replaced the mantissa `csa_tree` (ripple-carry 4:2 compressor based) with a carry-save Wallace tree** (`wallace_tree` module): no horizontal carry chains, log depth. (→ 784k)
+5. **4-ary max tree with a `max4` cell** instead of binary comparator levels: 17→9→... fewer compare levels. (→ 746k)
+6. **Shrunk the encoder barrel shifter** from 42-bit right shift to 29-bit left shift via `(rg_exp_mant << 14) >> s = rg_exp_mant << (14-s)`. (→ 743k)
+7. **Folded round increment and sign-magnitude conversion into one adder** in `posit_encoder`: `magnitude = (value_before_round XOR sign) + (round_value XOR sign)`. (part of 743k)
+8. **Stopped registering 6 redundant upper bits per aligned lane** (all sign copies after XOR), replacing them with one correction operand `sign_count − (sign_count<<14)` mod 2²⁰, and widened the Wallace tree to 18 operands. (→ 729k)
+
+### What regressed or failed
+- Moving the exponent max tree + difference subtraction into the same pipe stage (extra pipeline register, shift amounts registered): **worse** (1,050k) — it just moved the long path, didn't shorten it.
+- A carry-chain-free 4:2 compressor rewrite: mapped **worse** both times (805k).
+- An explicit Kogge-Stone 20-bit final adder: **worse** (816k); plain `+` mapped better.
+- Computing `-(a+b)` in parallel from the CSA pair: **worse** (827k).
+- Moving encoder regime/shift-amount logic before pipe5: **worse** (779k), and it took two width bugs to land; reverted.
+- My first version of the lane-correction operand had a width/self-determined-shift bug and then a wrong factor (63·2¹⁴ = 2²⁰−2¹⁴ mod 2²⁰); both were caught by the 2M-vector sim, not by lint.
+
+### Lessons
+- The reference RTL's ripple-carry compressor tree and per-lane negate were the dominant costs; bit-level restructuring (carry-save, algebraic identities) beat adder-for-adder substitution.
+- Always verify each "equivalent" identity with the full vector suite immediately — two seemingly correct math rewrites failed only in simulation.
+- `target_delay` barely changed ADP (300/500/700 gave the same or slightly worse results); RTL structure is the lever, as the prompt suggested.
+- Checkpoint best designs to separate files and keep reverting aggressively; only ~6 of ~18 experiments improved the score.

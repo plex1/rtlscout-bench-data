@@ -1,0 +1,1 @@
+// copy of starting_point.v for optimization baseline

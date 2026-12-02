@@ -1,0 +1,25 @@
+## Summary
+
+**Best verified result:** `design.sv` — PASS (0/1,028,192 checks), `area_delay_product = 632,881.9` (area ≈ 451.2, delay ≈ 1402.7 ps), versus the unmodified `starting_point.sv` baseline of 645,629.3 (area 441.5, delay 1462.2 ps). This was eval #7. The final on-disk `design.sv` restores exactly that eval-7 structure, so it is the file to keep/submit.
+
+### 1. Approaches tried
+- **Baseline first:** copied `starting_point.sv` verbatim into `design.sv` (headers/comments trimmed only) and confirmed a bit-identical netlist/cost — a safe reference point.
+- **Carry-select adders:** replaced the three ripple `+`/`-` operators on the long paths (37-bit partitioned main adder, 32-bit rounding adder, 32-bit divider add/sub) with a parameterized `cs_add` module (block size 4).
+- **Decode factoring:** replaced wide equality chains on `operator_i` with bit-field tests, e.g. `adder_op_b_negate = ((operator_i[6:3]==4'b0011) & operator_i[0]) | is_subrot_i`, `shift_use_round = (operator_i[6:3]==4'b0011)`, and `adder_round_value` keyed on `operator_i[2]` within the adder family.
+- **Result-mux restructuring:** tried rewriting the `unique case` output mux as an if/else priority chain with grouped opcode predicates.
+
+### 2. What had the most impact
+- The **carry-select adders** were the biggest single lever on the arithmetic paths (the main adder feeds adder → round → shift → result).
+- **Decode factoring** was essentially free area-wise and cut the op-decode depth feeding the shifter/adder control, moving delay 1444.5 → 1402.7 ps and ADP 650,821 → 632,882. This was the best combined point.
+- A subtle but essential correctness detail: the reference's 37-bit LHS makes its adder a true **37-bit sign-extended** add, so `adder_result_expanded[36]` is a carry-out, not a copy of bit 35. My first 36-bit carry-select version broke CLIP; widening `cs_add` to 37 bits with `{adder_in_a[35], adder_in_a}` operands fixed it.
+
+### 3. What didn't work / regressed
+- **36-bit main adder:** functional bug in CLIP/CLIPU (1000 errors) due to the 37-bit context-determined semantics above.
+- **If/else grouped result mux (eval #9):** lowered area (438.7) but raised delay to 1473.9 ps, giving ADP 646,636 — worse than the plain `unique case`, which maps to a balanced mux. Reverted to the original `case`.
+- Also fixed two self-inflicted issues along the way: a duplicated declaration block and a leftover named-block label (`shuffle_byte__sel_dummy`) in the shuffle decode.
+
+### 4. Lessons / next steps
+- The critical path is now **opcode decode + result selection**, not the adder: from `operator_i[6]` through a large decode/mux network to `result_o`. Next optimizations should target that: precompute a compact one-hot/decoded opcode vector once, share common sub-expressions across the shifter/adder/compare blocks, or split the result mux into a two-level tree.
+- Synthesis is stochastic with respect to structure; always re-measure after each change and keep a known-good file (I kept `design_orig.sv`, `csadd.svh`, `ppadd.svh`, `fastadd.svh`, `patch.py` as scratch).
+- `target_delay` had no effect on cost here (200 vs 500 gave identical results); the RTL structure is the real lever.
+- Not yet tried, likely fruitful: a Kogge-Stone/prefix adder (`ppadd.svh` is already written) for the 37-bit main adder instead of carry-select, simplifying the `bmask` shift-network, and sharing the compare/minmax/clip subtract paths.

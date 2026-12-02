@@ -1,0 +1,33 @@
+## 1. Approaches tried and best result
+
+- **Baseline:** `starting_point.v` passed all vectors (`0/20672` failures) at **9.4966e6** area-delay product (area 4273.69, delay 2222.10 ps). The critical path was the transpose RAM’s 32-word read mux, driven by a high-fanout address register.
+- **Best validated result:** **5.8156e6** (area 4290.62, delay 1355.43 ps), still `0/20672` failures.
+- The best configuration used exact-width arithmetic, a restructured transpose store, and cheap exact division by 256.
+
+## 2. Optimizations with the most impact
+
+1. **Transpose RAM restructuring + address replication** (`starting_point.v`, `jpeg_idct_transpose`):
+   - Packed pairs of 32-bit words into 64-bit rows (`mem0..mem3[0:15]`).
+   - Replicated `rd_addr_q` into four independent per-bank copies (`rd_addr_b0_q`…`b3_q`) with matching update logic, reducing fanout.
+   - This was the largest win: **9.50e6 → 6.22e6**, delay **2222 → 1439 ps**.
+2. **Narrowed multiplier operands** in both IDCT passes: `mul0_b`…`mul4_b` from 32 to 16 bits. This is exact because only 16-bit cosine constants are loaded, and the low 32 product bits are unchanged. Cost dropped to the best **5.8156e6**.
+3. **Replaced inferred division** `(p * 181) / 256` with the exact truncating-toward-zero form:
+   ```verilog
+   (p + ((p < 0) ? 32'sd255 : 32'sd0)) >>> 8
+   ```
+   Also simplified `ptr_conv(ptr_q)` to `{ptr_q[2:0], ptr_q[5:3]}`. These were roughly cost-neutral alone but removed divider/LUT logic.
+
+## 3. Regressions and failed experiments
+
+- Alternative `/256` formulations were worse:
+  - `q = p >>> 8; q + (p[31] && p[7:0] != 0)`: **6.359e6**, delay 1484 ps.
+  - Two-statement bias-then-shift form: **6.13e6**, delay ~1429 ps.
+- A late attempt to pipeline the x-pass division and output writes **broke correctness** (15,367 errors). The cause was an `else if` output-write chain starving writes during continuous valid, plus pipeline alignment mistakes. I changed the writes to independent `if`s, but that final experiment was **not re-evaluated**.
+- Therefore, the current `starting_point.v` contains unverified late edits; the best known-good version is the earlier single-stage x/y output pipeline with the narrow multipliers.
+
+## 4. Lessons for next time
+
+- Preserve exact cycle alignment when adding pipeline stages; the x/y output scheduler assumes specific `out_stg3_idx_q` timings.
+- Avoid `else if` priority chains for writes that must both happen during back-to-back valid traffic.
+- Revert early and save known-good snapshots under separate filenames; this run lost the clean best-source state.
+- Next steps: restore the eval-5 x-pass structure, then pipeline the **y-pass** multiply/division path carefully, or pipeline `o_t6_5` multiplication one stage earlier while keeping valid/data aligned.

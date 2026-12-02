@@ -1,0 +1,23 @@
+## Summary
+
+**Best passing result:** `design_base.sv` — a thin wrapper including `starting_point.sv` unchanged.  
+**Cost:** `645,629.32` area_delay_product (area `441.54`, delay `1462.22 ps`), 0/1,028,192 check failures.
+
+### 1. Approaches tried
+- Established the unmodified upstream ALU as a known-good baseline (`design_base.sv`).
+- Attempted a full flattened rewrite in `design.sv`, with helper submodules extracted to `helpers.svh`: per-lane adders instead of the 36-bit expanded adder, shared 64-bit funnel shifters, simplified compare/min/max/clip logic, direct shuffle/pack/extract/insert networks, and the original serial divider.
+- Built local debug/equivalence infrastructure (`eq_tb.sv`, `dbg_tb.sv`, `dbg2_tb.sv`, `mkref.sh`, `run_eq.sh`) to compare against a renamed copy of the reference.
+
+### 2. Optimizations with most impact
+None were validated: the rewrite never reached a passing evaluation, so the best measured cost remains the untouched baseline. The obvious optimization targets are the long `operator decode → adder/round → shifter → result mux` path and the large shuffle/compare muxing, but they need incremental, equivalence-checked changes.
+
+### 3. What failed or regressed
+- Including `starting_point.sv` with a macro-renamed top module passed lint/sim but failed Yosys with `Re-definition of module cv32e40p_alu`; extracting `helpers.svh` fixed that.
+- Fixed several rewrite bugs: SRA needed 64-bit sign extension (a 33-bit signed shift sign-extended from bit 32), BEXT needed a 64-bit arithmetic shift, comparison signedness must be per byte lane (`cmp_signed`), and BEXT sign fill must be gated to `ALU_BEXT` only.
+- The final blocker is divider-only. In `design.sv`, `clb5 = ff1_result - 5'd1` is 5 bits, but the reference’s `clb_result` is 6 bits. For divisors with `a[31]=1`, the reference computes `clb_result = 6'h3f`, so `div_shift` wraps to 0 and the division is short; the rewrite produces a 32-cycle shift. This desynchronizes `ready_o` and corrupts later back-to-back div/rem operations. The likely fix is a 6-bit `clb_result = {1'b0, ff1_result} - 6'd1`, used for `div_shift_int`, while keeping the low bits for CLB.
+
+### 4. Lessons for next time
+- Preserve exact Verilog expression widths in timing-critical handshake paths; a one-bit width difference changed divider latency dramatically.
+- Get a local randomized equivalence loop running before the full 1M-vector evaluation, and debug the first mismatch rather than cascades.
+- Optimize incrementally from a passing baseline instead of rewriting the whole ALU at once.
+- `target_delay` (500 vs 200 ps) had no effect on the measured baseline cost; RTL structure is the real lever.

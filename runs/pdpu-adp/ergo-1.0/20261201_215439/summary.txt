@@ -1,0 +1,26 @@
+## Summary
+
+### Best result
+- **832,097 area_delay_product** (area ≈ 1006, delay ≈ 827 ps), PASS with 0/1,999,992 failures.
+- Achieved in `starting_point.v` at evaluation 12. The file currently also contains the later `posit_encoder_fast` experiment; the exact post-revert combination was not re-measured, so the 832k configuration should be restored by reverting the `posit_encoder_fast` instantiation if it regresses.
+
+### What worked
+1. **Completed the mantissa multiply before pipeline register 2**: register `mul_sum + mul_carry` directly instead of registering both CSA outputs. This removed a 14-bit carry-propagate add from the alignment stage.
+2. **Eliminated the per-operand two’s-complement incrementers in p2→p3**: replace `sign ? ~x+1 : x` with `x ^ {W{sign}}` and compensate using a balanced popcount of the 17 sign bits. Folding the popcount in as one extra CSA operand (18 operands instead of 17) kept exactness with no extra serial adder.
+3. **Cheaper shift-amount saturation**: `diff_low | {4{|diff_high}}` instead of a mux against `ALIGN_WIDTH`; equivalent because shifts of 14 and 15 both zero a 14-bit operand.
+4. These together reduced delay from 910 ps to 827 ps and area from 1064 to 1006.
+
+### What regressed or failed
+- **Moving exponent differences/shift amounts into p1→p2**: made the exponent-max tree plus subtract the critical path (1120 ps, ADP 1.13M).
+- **Popcount computed after pipe3**: added an 18-operand CSA plus correction in the accumulation stage (997 ps).
+- **Splitting the posit encoder across pipe5**: extra registers and logic increased ADP to 886k.
+- **Precomputed negated sum in parallel**: extra 20-bit adder increased area/delay (896k).
+- **Plain `*` mantissa multipliers**: slightly worse than the Booth/CSA implementation (846k).
+- **Custom Wallace `csa_tree_fast`**: worse than the existing recursive `csa_tree` (909k).
+- `target_delay=900` also gave a worse ADP (906k) than the default 500 ps constraint.
+
+### Lessons
+- The dominant lever was **moving logic across the fixed pipeline boundaries**, not micro-optimizing individual operators: align/multiply in p1→p2→p3 and the accumulator CSA in p3→p4 must stay balanced.
+- Exactness tricks (deferred `+1` correction via popcount) are effective only when the correction is absorbed into an existing CSA tree, not placed after a carry-propagate adder.
+- Several intuitively “faster” structures (Wallace tree, parallel negation, narrower encoder) lost after technology mapping; always measure rather than assume.
+- A practical tooling lesson: the flow rejects duplicate module names, and standalone files must contain `pdpu_top_pipelined`; direct include-based module renaming failed under yosys, so editing `starting_point.v` incrementally was the reliable workflow.

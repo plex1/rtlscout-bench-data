@@ -1,0 +1,1 @@
+ls -la / 2>/dev/null | head -30; echo ---; ls -la ~ 2>/dev/null | head; echo ---; find / -maxdepth 3 -name 'Makefile' -o -maxdepth 3 -name 'run_eval*' 2>/dev/null | head -20

@@ -1,0 +1,4140 @@
+================================================================================
+BENCHMARK : jpeg_idct_2d_verilog
+MODEL     : amazon/ergo-1.0
+METRIC    : area_delay_product
+RESULT    : PASS  |  best cost: 5.816e+06 area_delay_product  (eval 5)
+STEPS: 60  |  duration: 2030.42s
+================================================================================
+
+[SYSTEM]
+You are an RTL (Register Transfer Level) design agent. Your task is to create a Verilog/SystemVerilog design that satisfies the given specification, is functionally correct, and has minimal cost (area_delay_product).
+
+**Cost metric `area_delay_product`:** area × achieved critical-path delay — the classic area-delay product. Does NOT include simulation cycle count (contrast with the 'area_runtime_product' metric). Cost is measured on your design alone. The testbench and everything it owns (checking logic, the external memories, etc.) is not synthesized and contributes nothing to area, delay, power, or energy.
+
+## Specification
+Full 8x8 2-D IDCT of a baseline JPEG decoder (ultraembedded/core_jpeg), module
+name `jpeg_idct_2d`: the row pass (jpeg_idct_x, OUT_SHIFT=11), a double-buffered
+corner-turn (jpeg_idct_transpose with four 32x32 dual-port RAMs), and the column
+pass (jpeg_idct_y, OUT_SHIFT=15), composed exactly as in the original decoder
+(downstream ready tied high; the row pass accepts no backpressure). Each 1-D
+pass is the factorized (AAN-style) algorithm with cosine constants scaled by
+4096 (C1..C7 = 4017, 3784, 3406, 2896, 2276, 1567, 799), time-sharing 5
+multipliers over an 8-beat schedule. ALL arithmetic is evaluated in 32-bit
+signed context with wrap-around; outputs of each pass are arithmetic-shifted
+right (11 then 15); the 1/sqrt(2) odd-part scaling is `(x * 181) / 256` where
+`*` wraps at 32 bits and `/` is SIGNED division truncating toward zero. This
+exact fixed-point behavior is what the golden vectors encode.
+
+Interface (clocked, sync active-high reset `rst`; no backpressure):
+  inputs : clk, rst, img_start_i (1-cycle pulse resets the output streamers),
+           img_end_i (unused), inport_valid_i, inport_idx_i[2:0],
+           inport_data0..3_i[15:0]
+  outputs: outport_valid_o, outport_data_o[31:0], outport_idx_o[5:0]
+
+Input protocol (the upstream block serializer's FIXED schedule, reproduced
+exactly by the testbench): per row of 8 coefficients c0..c7 (16-bit signed),
+8 back-to-back valid beats with idx = 0..7; the four data lanes carry the EVEN
+set (c0,c2,c4,c6) on beats idx in {0,2,5,7} and the ODD set (c1,c3,c5,c7) on
+beats idx in {1,3,4,6}. 8 rows back-to-back form a 64-beat block; between
+blocks there are >= 2 idle cycles (valid=0, idx=0, data=0). Pipeline registers
+advance every clock regardless of valid — designs must be robust to the gap
+pattern exactly as the original is.
+
+Output (fixed schedule): 64 values per block streamed on outport_valid_o; the
+k-th streamed value of a block carries outport_idx_o = {k[2:0], k[5:3]} (the
+column pass emits column-major; the idx label gives the ROW-MAJOR pixel
+position) and must match the expected output at that position. The stream of a
+block overlaps the next block's input beats (the transpose double-buffers one
+full block).
+
+A working starting point is provided: `starting_point.v` contains the
+ORIGINAL core_jpeg modules (Apache 2.0), unmodified, under a thin composition
+top. It passes all golden vectors (they were generated from it — the original
+RTL is the correctness oracle). Study it, then optimize while preserving its
+exact behavior. Sibling benchmark: `jpeg_idct_2d_spire` (identical tb.sv +
+vectors.dat, bit-exact SpireHDL starting point). The 1-D row pass alone is
+also available as the `jpeg_idct_x_*` benchmarks.
+
+NOTE on memories: the cost-evaluation synthesis flow targets a standard-cell
+library with no RAM macros, so every behavioral memory in this design (the
+transpose buffers, block_out, etc.) is inferred as a register array plus mux
+decode REGARDLESS of coding style. Optimizing that decode/mux logic is fair
+game; instantiating a hard RAM macro is not possible in this flow.
+
+## Tools
+- create_file: Create a new file in your working directory
+- replace_file: Replace the entire contents of an existing file
+- apply_diff: Apply a unified diff to modify a file
+- edit_file: Edit a file by replacing an exact string match with new content. Provide old_string (must match exactly once) and new_string.
+- ls: List files in your working directory
+- read_file: Read the contents of a file
+- run_evaluation(filename[, target_delay]): Run evaluation on the given design file. Returns correctness (Verilator simulation) + cost (Yosys area_delay_product). The filename must be your main design file (e.g. 'design.sv'). Optionally pass target_delay (ps) to override the synthesis timing constraint.
+
+## Strategy
+1. Lay out an action plan. Try to cover a diverse set of approaches in your plan to increase the chances of finding a good solution within the step limit. Also once you find a new best solution, explore close solutions. Trade off exploration with exploitation.
+2. First, create a simple, straightforward design that is functionally correct. Focus on getting 100% correctness first.
+3. Run evaluation to confirm correctness and get the initial cost (area_delay_product).
+4. ONLY after achieving 100% correctness, try to optimize the design to reduce the area_delay_product.
+5. After each optimization, run evaluation to verify correctness is maintained and check the new cost.
+6. If an optimization breaks correctness, revert and try a different approach.
+7. Keep iterating until you run out of steps — use every step to try improvements. The run ends automatically at the step limit; your best passing design is kept.
+
+In general, be creative and take risk. At least after you have a correct design, try bold optimizations to reduce area_delay_product, even if they might break correctness. You can always revert if it doesn't work.
+The best results you obtain which is 100% correctness counts.
+Try to beat at least the straightforward implementation.
+
+Running evaluation is crucial after every change to ensure correctness and track cost. Do not skip evaluations.
+
+You may do some 'thinking' alongside with your tool calling responses to explain your reasoning, but always remember to call a tool in every response.
+
+## Important
+- Always call a tool in every response.
+- You have a maximum of **60 steps** (LLM turns). Budget them wisely: get a correct design first, then optimise. You may batch tool calls in one response --- at most 8, and only one `run_evaluation`.
+- The best result is the one with lowest cost among designs that pass 100% of testbench checks.
+- Use different filenames for different design variants so you can retrieve them later.
+- If context files (e.g. component source files) are in your workspace, you can modify them directly using edit_file or replace_file to optimize the design. Make targeted, incremental changes rather than rewriting files from scratch — small edits are less likely to introduce bugs.
+- Write clean, synthesizable RTL code.
+- You can pass `target_delay` (ps) to `run_evaluation` to try different synthesis timing constraints; experimenting with this may improve PPA results (lower target delay may reduce delay, higher target delay may reduce area/transistor count). target_delay must be > 0.
+- Do not spend too many steps sweeping `target_delay` — basically if you want to minimize delay choose a low value,if you want to minimize area/transistor count choose a high value. That's it.A few targeted experiments are more productive than an exhaustive sweep.
+
+## Delay Optimization Tips
+- `target_delay` trades area against delay (a lower value pressures toward faster logic, a higher value lets Yosys re-map to smaller cells). Do not overly iterate on different target delays; often the RTL structure is the real lever, target_delay is only a minor secondary knob.
+- After getting a correct design, try different accumulation orderings (sequential vs. tree) and compare results — Yosys synthesis can produce noticeably different delays (~10 ps) from structurally similar descriptions.
+- For designs dominated by a multiply-accumulate chain, the critical path is the multiplier followed by the adder tree. Reducing the adder depth or splitting into parallel partial sums can help.
+
+## Reference Implementations
+The following are reference implementations for inspiration. Study them for patterns and techniques, but do not copy them directly — adapt ideas to your specific design.
+
+### Parallel-prefix adder (ripple-carry / carry-lookahead) (Add.sv)
+```systemverilog
+// Copyright 2024 ETH Zurich and University of Bologna.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+//
+// Based on the work by Reto Zimmermann 1998 - ETH Zürich
+// Originally written in VHDL, available under: 
+// https://iis-people.ee.ethz.ch/~zimmi/arith_lib.html#library
+//
+// Authors:
+// - Thomas Benz <tbenz@iis.ee.ethz.ch>
+// - Philippe Sauter <phsauter@iis.ee.ethz.ch>
+// - Paul Scheffler <paulsc@iis.ee.ethz.ch>
+//
+// Description :
+// Binary adder using ripple-carry or parallel-prefix carry-lookahead logic.
+// S = A+B
+
+module Add #(
+	parameter int              width = 8,             // word width
+	parameter lau_pkg::speed_e speed = lau_pkg::FAST  // performance parameter
+) (
+	input  logic [width-1:0] A,  // operands
+	input  logic [width-1:0] B,
+	output logic [width-1:0] S   // sum
+);
+
+	// Function: Binary adder using parallel-prefix carry-lookahead logic.
+
+	logic [width-1:0] GI, PI;  // prefix gen./prop. in
+	logic [width-1:0] GO, PO;  // prefix gen./prop. out
+	logic [width-1:0] PT;  // adder propagate temp
+
+	// Internal signals for unsigned operands
+	logic [width-1:0] Auns, Buns, Suns;
+
+	// default ripple-carry adder as slow implementation
+	if (speed == lau_pkg::SLOW) begin
+		// type conversion: std_logic_vector -> unsigned
+		assign Auns = A;
+		assign Buns = B;
+
+		// addition
+		assign Suns = Auns + Buns;
+
+		// type conversion: unsigned -> std_logic_vector
+		assign S = Suns;
+	end else begin
+		// parallel-prefix adders as medium and fast implementations
+
+		// calculate prefix input generate/propagate signals
+		assign GI = A & B;
+		assign PI = A | B;
+		// calculate adder propagate signals (PT = A xor B)
+		assign PT = ~GI & PI;
+
+		// calculate prefix output generate/propagate signals
+		PrefixAndOr #(
+			.width(width),
+			.speed(speed)
+		) prefix (
+			.GI(GI),
+			.PI(PI),
+			.GO(GO),
+			.PO(PO)
+		);
+
+		// calculate sum bits
+		assign S = PT ^ {GO[width-2:0], 1'b0};
+	end
+endmodule
+
+
+
+module behavioural_Add #(
+	parameter int              width = 8,             // word width
+	parameter lau_pkg::speed_e speed = lau_pkg::FAST  // performance parameter
+) (
+	input  logic [width-1:0] A,  // operands
+	input  logic [width-1:0] B,
+	output logic [width-1:0] S   // sum
+);
+	assign S = A + B;
+endmodule
+```
+
+### Prefix AND-OR structures (Sklansky, Brent-Kung, serial) (PrefixAndOr.sv)
+```systemverilog
+// Copyright 2024 ETH Zurich and University of Bologna.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+//
+// Based on the work by Reto Zimmermann 1998 - ETH Zürich
+// Originally written in VHDL, available under: 
+// https://iis-people.ee.ethz.ch/~zimmi/arith_lib.html#library
+//
+// Authors:
+// - Thomas Benz <tbenz@iis.ee.ethz.ch>
+// - Philippe Sauter <phsauter@iis.ee.ethz.ch>
+// - Paul Scheffler <paulsc@iis.ee.ethz.ch>
+//
+// Description :
+// Prefix structures of different depth (i.e. speed) for carry calculation
+// in binary adders. Compute in m levels new generate/propagate signal pairs
+// for always larger groups of bits. Generate signals of the last level correspond
+// to carries in binary addition. Basic logic operations: AND-OR for generate
+// signals, AND for propagate signals.
+
+module PrefixAndOr #(
+	parameter int              width = 8,             // word width
+	parameter lau_pkg::speed_e speed = lau_pkg::FAST  // performance parameter
+) (
+	input  logic [width-1:0] GI,  // gen./prop. in
+	input  logic [width-1:0] PI,  // gen./prop. in
+	output logic [width-1:0] GO,  // gen./prop. out
+	output logic [width-1:0] PO   // gen./prop. out
+);
+
+	// Constants
+	localparam int n = width;  // prefix structure width
+	localparam int m = $clog2(width);  // prefix structure depth
+
+	// Sklansky parallel-prefix carry-lookahead structure
+	if (speed == lau_pkg::FAST) begin : fastPrefix
+		logic [(m+1)*n-1:0] GT, PT;  // gen./prop. temp
+			assign GT[n-1:0] = GI;
+			assign PT[n-1:0] = PI;
+			for (genvar l = 1; l <= m; l++) begin : levels
+				for (genvar k = 0; k < 2 ** (m - l); k++) begin : groups
+					for (genvar i = 0; i < 2 ** (l - 1); i++) begin : bits
+						// pass prop and gen to following nodes
+						if ((k * 2 ** l + i) < n) begin : white
+							assign GT[l*n+k*2**l+i] = GT[(l-1)*n+k*2**l+i];
+							assign PT[l*n+k*2**l+i] = PT[(l-1)*n+k*2**l+i];
+						end
+						// calculate new propagate and generate
+						if ((k * 2 ** l + 2 ** (l - 1) + i) < n) begin : black
+							assign GT[l*n + k*2**l + 2**(l-1) + i] = 
+												GT[(l-1)*n + k*2**l + 2**(l-1) + i]
+											  | (  PT[(l-1)*n + k*2**l + 2**(l-1) + i]
+												 & GT[(l-1)*n + k*2**l + 2**(l-1) - 1] );
+							assign PT[l*n + k*2**l + 2**(l-1) + i] = 
+													PT[(l-1)*n + k*2**l + 2**(l-1) + i]
+												  & PT[(l-1)*n + k*2**l + 2**(l-1) - 1];
+						end
+					end
+				end
+			end
+			assign GO = GT[(m+1)*n-1 : m*n];
+			assign PO = PT[(m+1)*n-1 : m*n];
+	end
+
+	// Brent-Kung parallel-prefix carry-lookahead structure
+	if (speed == lau_pkg::MEDIUM) begin : mediumPrefix
+		logic [(2*m)*n -1:0] GT, PT;  // gen./prop. temp
+		assign GT[n-1:0] = GI;
+		assign PT[n-1:0] = PI;
+
+		for (genvar l = 1; l <= m; l++) begin : levels1
+			for (genvar k = 0; k < 2**(m-l); k++) begin : groups
+				for (genvar i = 0; i < 2**l -1; i++) begin : bits
+					if ((k* 2**l +i) < n) begin : white
+						assign GT[l*n + k* 2**l +i] = GT[(l-1)*n + k* 2**l +i];
+						assign PT[l*n + k* 2**l +i] = PT[(l-1)*n + k* 2**l +i];
+					end // white
+				end // bits
+				if ((k* 2**l + 2**l -1) < n) begin : black
+					assign GT[l*n + k* 2**l + 2**l -1] =
+								GT[(l-1)*n + k* 2**l + 2**l - 1] |
+							  | (  PT[(l-1)*n + k* 2**l + 2**l     -1] 
+							     & GT[(l-1)*n + k* 2**l + 2**(l-1) -1]);
+					assign PT[l*n + k* 2**l + 2**l -1] =
+								PT[(l-1)*n + k*2**l + 2**l     -1] 
+							  & PT[(l-1)*n + k*2**l + 2**(l-1) -1];
+				end // black
+			end
+		end // level1
+		for (genvar l = m +1; l < 2*m; l++) begin : levels2
+			for (genvar i = 0; i < 2**(2*m -l); i++) begin : bits
+				if (i < n) begin : white
+					assign GT[l*n +i] = GT[(l-1)*n +i];
+					assign PT[l*n +i] = PT[(l-1)*n +i];
+				end // white
+			end // bits
+			for (genvar k = 1; k < 2**(l-m); k++) begin : groups
+				if (l < 2*m -1) begin : empty
+					for (genvar i = 0; i < 2**(2*m -l -1) -1; i++) begin : bits
+						if ((k* 2**(2*m -l) +i) < n) begin : white
+							assign GT[l*n + k* 2**(2*m -l) +i] = GT[(l-1)*n + k* 2**(2*m -l) +i];
+							assign PT[l*n + k* 2**(2*m -l) +i] = PT[(l-1)*n + k* 2**(2*m -l) +i];
+						end // white
+					end
+				end // empty
+				if ((k* 2**(2*m -l) + 2**(2*m -l -1) -1) < n) begin : black
+					assign GT[l*n + k* 2**(2*m -l) + 2**(2*m -l-1) -1] = 
+								GT[(l-1)*n + k* 2**(2*m-l) + 2**(2*m -l-1) -1]
+							  | (  PT[(l-1)*n + k* 2**(2*m-l) + 2**(2*m-l-1) -1] 
+								 & GT[(l-1)*n + k* 2**(2*m-l) -1] );
+					assign PT[l*n + k* 2**(2*m -l) + 2**(2*m -l-1) -1] = 
+								PT[(l-1)*n + k* 2**(2*m -l) + 2**(2*m -l-1) -1]
+							  & PT[(l-1)*n + k* 2**(2*m -l) -1];
+				end // black
+				for (genvar i = 2**(2*m -l-1); i < 2**(2*m -l); i++) begin : bits
+					if ((k* 2**(2*m -l) +i) < n) begin : white
+						assign GT[l*n + k* 2**(2*m -l) +i] = GT[(l-1)*n + k* 2**(2*m -l) +i];
+						assign PT[l*n + k* 2**(2*m -l) +i] = PT[(l-1)*n + k* 2**(2*m -l) +i];
+					end // white
+				end
+			end
+		end // level2
+		assign GO = GT[2*m*n -1 : (2*m -1) * n];
+		assign PO = PT[2*m*n -1 : (2*m -1) * n];
+	end  // Serial-prefix carry-lookahead structure
+	else if (speed == lau_pkg::SLOW) begin : slowPrefix
+		logic [n-1:0] GT, PT;  // gen./prop. temp
+		assign GT[0] = GI[0];
+		assign PT[0] = PI[0];
+		
+		for (genvar i = 1; i < n; i++) begin : bits
+			assign GT[i] = GI[i] | (PI[i] & GT[i-1]);
+			assign PT[i] = PI[i] & PT[i-1];
+		end
+		assign GO = GT;
+		assign PO = PT;
+	end
+
+endmodule
+
+```
+
+
+[USER]
+Please create the design according to the specification. Start with a simple correct implementation, evaluate it, then optimize.
+
+[ASSISTANT]
+  -> ls()
+
+[TOOL RESULT]
+[Step 1/60]
+Files:
+starting_point.v
+tb.sv
+vectors.dat
+
+[ASSISTANT]
+  -> read_file(filename='starting_point.v', limit=200)
+
+[TOOL RESULT]
+[Step 2/60]
+//-----------------------------------------------------------------
+// jpeg_idct_2d — full 8x8 2-D IDCT of the baseline JPEG decoder
+// (ultraembedded/core_jpeg, Apache 2.0): the verbatim composition of
+// jpeg_idct_x -> jpeg_idct_transpose (double-buffered corner-turn RAMs)
+// -> jpeg_idct_y, exactly as instantiated in the original jpeg_idct.v
+// (downstream ready tied high; the x-pass accepts no backpressure).
+// The submodules below are the ORIGINAL core_jpeg sources, unmodified.
+//-----------------------------------------------------------------
+module jpeg_idct_2d
+(
+     input           clk
+    ,input           rst
+    ,input           img_start_i
+    ,input           img_end_i
+    ,input           inport_valid_i
+    ,input  [ 15:0]  inport_data0_i
+    ,input  [ 15:0]  inport_data1_i
+    ,input  [ 15:0]  inport_data2_i
+    ,input  [ 15:0]  inport_data3_i
+    ,input  [  2:0]  inport_idx_i
+    ,output          outport_valid_o
+    ,output [ 31:0]  outport_data_o
+    ,output [  5:0]  outport_idx_o
+);
+
+wire          idct_x_valid_w;
+wire [ 31:0]  idct_x_data_w;
+wire [  5:0]  idct_x_idx_w;
+wire          idct_x_accept_w;
+
+jpeg_idct_x
+u_idct_x
+(
+     .clk(clk)
+    ,.rst(rst)
+    ,.img_start_i(img_start_i)
+    ,.img_end_i(img_end_i)
+    ,.inport_valid_i(inport_valid_i)
+    ,.inport_data0_i(inport_data0_i)
+    ,.inport_data1_i(inport_data1_i)
+    ,.inport_data2_i(inport_data2_i)
+    ,.inport_data3_i(inport_data3_i)
+    ,.inport_idx_i(inport_idx_i)
+    ,.outport_valid_o(idct_x_valid_w)
+    ,.outport_data_o(idct_x_data_w)
+    ,.outport_idx_o(idct_x_idx_w)
+);
+
+wire          transpose_valid_w;
+wire [ 31:0]  transpose_data0_w;
+wire [ 31:0]  transpose_data1_w;
+wire [ 31:0]  transpose_data2_w;
+wire [ 31:0]  transpose_data3_w;
+wire [  2:0]  transpose_idx_w;
+wire          transpose_ready_w = 1'b1;
+
+jpeg_idct_transpose
+u_transpose
+(
+     .clk(clk)
+    ,.rst(rst)
+    ,.img_start_i(img_start_i)
+    ,.img_end_i(img_end_i)
+    ,.inport_valid_i(idct_x_valid_w)
+    ,.inport_data_i(idct_x_data_w)
+    ,.inport_idx_i(idct_x_idx_w)
+    ,.inport_accept_o(idct_x_accept_w)
+    ,.outport_valid_o(transpose_valid_w)
+    ,.outport_data0_o(transpose_data0_w)
+    ,.outport_data1_o(transpose_data1_w)
+    ,.outport_data2_o(transpose_data2_w)
+    ,.outport_data3_o(transpose_data3_w)
+    ,.outport_idx_o(transpose_idx_w)
+    ,.outport_ready_i(transpose_ready_w)
+);
+
+jpeg_idct_y
+u_idct_y
+(
+     .clk(clk)
+    ,.rst(rst)
+    ,.img_start_i(img_start_i)
+    ,.img_end_i(img_end_i)
+    ,.inport_valid_i(transpose_valid_w)
+    ,.inport_data0_i(transpose_data0_w)
+    ,.inport_data1_i(transpose_data1_w)
+    ,.inport_data2_i(transpose_data2_w)
+    ,.inport_data3_i(transpose_data3_w)
+    ,.inport_idx_i(transpose_idx_w)
+    ,.outport_valid_o(outport_valid_o)
+    ,.outport_data_o(outport_data_o)
+    ,.outport_idx_o(outport_idx_o)
+);
+
+endmodule
+//-----------------------------------------------------------------
+//                      Baseline JPEG Decoder
+//                             V0.1
+//                       Ultra-Embedded.com
+//                        Copyright 2020
+//
+//                   admin@ultra-embedded.com
+//-----------------------------------------------------------------
+//                      License: Apache 2.0
+// This IP can be freely used in commercial projects, however you may
+// want access to unreleased materials such as verification environments,
+// or test vectors, as well as changes to the IP for integration purposes.
+// If this is the case, contact the above address.
+// I am interested to hear how and where this IP is used, so please get
+// in touch!
+//-----------------------------------------------------------------
+// Copyright 2020 Ultra-Embedded.com
+// 
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+// 
+//     http://www.apache.org/licenses/LICENSE-2.0
+// 
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//-----------------------------------------------------------------
+
+module jpeg_idct_x
+//-----------------------------------------------------------------
+// Params
+//-----------------------------------------------------------------
+#(
+     parameter OUT_SHIFT        = 11
+    ,parameter INPUT_WIDTH      = 16
+)
+//-----------------------------------------------------------------
+// Ports
+//-----------------------------------------------------------------
+(
+    // Inputs
+     input           clk
+    ,input           rst
+    ,input           img_start_i
+    ,input           img_end_i
+    ,input           inport_valid_i
+    ,input  [ 15:0]  inport_data0_i
+    ,input  [ 15:0]  inport_data1_i
+    ,input  [ 15:0]  inport_data2_i
+    ,input  [ 15:0]  inport_data3_i
+    ,input  [  2:0]  inport_idx_i
+
+    // Outputs
+    ,output          outport_valid_o
+    ,output [ 31:0]  outport_data_o
+    ,output [  5:0]  outport_idx_o
+);
+
+
+
+
+localparam [15:0] C1_16 = 4017; // cos( pi/16) x4096
+localparam [15:0] C2_16 = 3784; // cos(2pi/16) x4096
+localparam [15:0] C3_16 = 3406; // cos(3pi/16) x4096
+localparam [15:0] C4_16 = 2896; // cos(4pi/16) x4096
+localparam [15:0] C5_16 = 2276; // cos(5pi/16) x4096
+localparam [15:0] C6_16 = 1567; // cos(6pi/16) x4096
+localparam [15:0] C7_16 = 799;  // cos(7pi/16) x4096
+
+wire signed [31:0] block_in_0_1 = {{16{inport_data0_i[15]}}, inport_data0_i};
+wire signed [31:0] block_in_2_3 = {{16{inport_data1_i[15]}}, inport_data1_i};
+wire signed [31:0] block_in_4_5 = {{16{inport_data2_i[15]}}, inport_data2_i};
+wire signed [31:0] block_in_6_7 = {{16{inport_data3_i[15]}}, inport_data3_i};
+
+//-----------------------------------------------------------------
+// IDCT
+//-----------------------------------------------------------------
+reg signed [31:0] i0;
+reg signed [31:0] mul0_a;
+reg signed [31:0] mul0_b;
+reg signed [31:0] mul1_a;
+reg signed [31:0] mul1_b;
+reg signed [31:0] mul2_a;
+reg signed [31:0] mul2_b;
+reg signed [31:0] mul3_a;
+reg signed [31:0] mul3_b;
+reg signed [31:0] mul4_a;
+reg signed [31:0] mul4_b;
+
+always @ (posedge clk )
+if (rst)
+begin
+    i0     <= 32'b0;
+    mul0_a <= 32'b0;
+    mul0_b <= 32'b0;
+    mul1_a <= 32'b0;
+    mul1_b <= 32'b0;
+    mul2_a <= 32'b0;
+    mul2_b <= 32'b0;
+    mul3_a <= 32'b0;
+    mul3_b <= 32'b0;
+    mul4_a <= 32'b0;
+
+... (showing lines 1-200 of 1381; use offset/limit for more)
+
+[ASSISTANT]
+  -> read_file(filename='starting_point.v', offset=200, limit=250)
+
+[TOOL RESULT]
+[Step 3/60]
+    mul4_a <= 32'b0;
+    mul4_b <= 32'b0;
+end
+else
+begin
+    /* verilator lint_off WIDTH */
+    case (inport_idx_i)
+    3'd0:
+    begin
+        i0     <= block_in_0_1 + block_in_4_5;
+        mul0_a <= block_in_2_3;
+        mul0_b <= C2_16;
+        mul1_a <= block_in_6_7;
+        mul1_b <= C6_16;
+    end
+    3'd1:
+    begin
+        mul0_a <= block_in_0_1;
+        mul0_b <= C1_16;
+        mul1_a <= block_in_6_7;
+        mul1_b <= C7_16;
+        mul2_a <= block_in_4_5;
+        mul2_b <= C5_16;
+        mul3_a <= block_in_2_3;
+        mul3_b <= C3_16;
+        mul4_a <= i0;
+        mul4_b <= C4_16;
+    end
+    3'd2:
+    begin
+        i0     <= block_in_0_1 - block_in_4_5;
+    end
+    3'd3:
+    begin
+        mul0_a <= block_in_0_1;
+        mul0_b <= C7_16;
+        mul1_a <= block_in_6_7;
+        mul1_b <= C1_16;
+        mul2_a <= block_in_4_5;
+        mul2_b <= C3_16;
+        mul3_a <= block_in_2_3;
+        mul3_b <= C5_16;
+    end
+    3'd4:
+    begin
+        mul0_a <= block_in_0_1;
+        mul0_b <= C7_16;
+        mul1_a <= block_in_6_7;
+        mul1_b <= C1_16;
+        mul2_a <= block_in_4_5;
+        mul2_b <= C3_16;
+        mul3_a <= block_in_2_3;
+        mul3_b <= C5_16;
+    end
+    3'd5:
+    begin
+        mul0_a <= block_in_2_3;
+        mul0_b <= C6_16;
+        mul1_a <= block_in_6_7;
+        mul1_b <= C2_16;
+        mul4_a <= i0;
+        mul4_b <= C4_16;
+    end
+    default:
+        ;
+    endcase
+    /* verilator lint_on WIDTH */
+end
+
+reg signed [31:0] mul0_q;
+reg signed [31:0] mul1_q;
+reg signed [31:0] mul2_q;
+reg signed [31:0] mul3_q;
+reg signed [31:0] mul4_q;
+
+always @ (posedge clk )
+if (rst)
+begin
+    mul0_q <= 32'b0;
+    mul1_q <= 32'b0;
+    mul2_q <= 32'b0;
+    mul3_q <= 32'b0;
+    mul4_q <= 32'b0;
+end
+else
+begin
+    mul0_q <= mul0_a * mul0_b;
+    mul1_q <= mul1_a * mul1_b;
+    mul2_q <= mul2_a * mul2_b;
+    mul3_q <= mul3_a * mul3_b;
+    mul4_q <= mul4_a * mul4_b;
+end
+
+reg signed [31:0] mul0;
+reg signed [31:0] mul1;
+reg signed [31:0] mul2;
+reg signed [31:0] mul3;
+reg signed [31:0] mul4;
+
+always @ (posedge clk )
+if (rst)
+begin
+    mul0 <= 32'b0;
+    mul1 <= 32'b0;
+    mul2 <= 32'b0;
+    mul3 <= 32'b0;
+    mul4 <= 32'b0;
+end
+else
+begin
+    mul0 <= mul0_q;
+    mul1 <= mul1_q;
+    mul2 <= mul2_q;
+    mul3 <= mul3_q;
+    mul4 <= mul4_q;
+end
+
+reg        out_stg0_valid_q;
+reg [2:0]  out_stg0_idx_q;
+
+always @ (posedge clk )
+if (rst)
+begin
+    out_stg0_valid_q <= 1'b0;
+    out_stg0_idx_q   <= 3'b0;
+end
+else
+begin
+    out_stg0_valid_q <= inport_valid_i;
+    out_stg0_idx_q   <= inport_idx_i;
+end
+
+reg        out_stg1_valid_q;
+reg [2:0]  out_stg1_idx_q;
+
+always @ (posedge clk )
+if (rst)
+begin
+    out_stg1_valid_q <= 1'b0;
+    out_stg1_idx_q   <= 3'b0;
+end
+else
+begin
+    out_stg1_valid_q <= out_stg0_valid_q;
+    out_stg1_idx_q   <= out_stg0_idx_q;
+end
+
+reg        out_stg2_valid_q;
+reg [2:0]  out_stg2_idx_q;
+
+always @ (posedge clk )
+if (rst)
+begin
+    out_stg2_valid_q <= 1'b0;
+    out_stg2_idx_q   <= 3'b0;
+end
+else
+begin
+    out_stg2_valid_q <= out_stg1_valid_q;
+    out_stg2_idx_q   <= out_stg1_idx_q;
+end
+
+reg signed [31:0] o_s5;
+reg signed [31:0] o_s6;
+reg signed [31:0] o_s7;
+reg signed [31:0] o_t0;
+reg signed [31:0] o_t1;
+reg signed [31:0] o_t2;
+reg signed [31:0] o_t3;
+reg signed [31:0] o_t4;
+reg signed [31:0] o_t5;
+reg signed [31:0] o_t6;
+reg signed [31:0] o_t7;
+reg signed [31:0] o_t6_5;
+reg signed [31:0] o_t5_6;
+
+always @ (posedge clk )
+if (rst)
+begin
+    o_s5   <= 32'b0;
+    o_s6   <= 32'b0;
+    o_s7   <= 32'b0;
+    o_t0   <= 32'b0;
+    o_t1   <= 32'b0;
+    o_t2   <= 32'b0;
+    o_t3   <= 32'b0;
+    o_t4   <= 32'b0;
+    o_t5   <= 32'b0;
+    o_t6   <= 32'b0;
+    o_t7   <= 32'b0;
+    o_t6_5 <= 32'b0;
+    o_t5_6 <= 32'b0;
+end
+else
+begin
+    case (out_stg2_idx_q)
+    3'd0:
+    begin
+        o_t3 <= mul0 + mul1; // s3
+    end
+    3'd1:
+    begin
+        o_s7 <= mul0 + mul1;
+        o_s6 <= mul2 + mul3;
+        o_t0 <= mul4;        // s0
+    end
+    3'd2:
+    begin
+        o_t0 <= o_t0 + o_t3; // t0
+        o_t3 <= o_t0 - o_t3; // t3
+        o_t7 <= o_s6 + o_s7;
+    end
+    3'd3:
+    begin
+        o_t4 <= (mul0 - mul1) + (mul2 - mul3);
+    end
+    3'd4:
+    begin
+        o_t0 <= mul0 - mul1; // s4
+        o_s5 <= mul2 - mul3;    
+    end
+    3'd5:
+    begin
+        o_t3 <= mul0 - mul1; // s2
+        o_t4 <= mul4; // s1
+        o_t5 <= o_t0 - o_s5;
+        o_t6 <= o_s7 - o_s6;
+    end
+    3'd6:
+    begin
+        o_t1 <= o_t4 + o_t3;
+        o_t2 <= o_t4 - o_t3;
+        o_t6_5 <= o_t6 - o_t5;
+        o_t5_6 <= o_t5 + o_t6;
+    end
+    default:
+    begin
+        o_s5 <= (o_t6_5 * 181) / 256; // 1/sqrt(2)
+        o_s6 <= (o_t5_6 * 181) / 256; // 1/sqrt(2)
+    end
+    endcase
+end
+
+reg        out_stg3_valid_q;
+reg [2:0]  out_stg3_idx_q;
+
+always @ (posedge clk )
+if (rst)
+begin
+    out_stg3_valid_q <= 1'b0;
+
+... (showing lines 200-449 of 1381; use offset/limit for more)
+
+[ASSISTANT]
+  -> read_file(filename='starting_point.v', offset=450, limit=300)
+
+[TOOL RESULT]
+[Step 4/60]
+    out_stg3_idx_q   <= 3'b0;
+end
+else
+begin
+    out_stg3_valid_q <= out_stg2_valid_q;
+    out_stg3_idx_q   <= out_stg2_idx_q;
+end
+
+reg signed [31:0] block_out[0:7];
+reg signed [31:0] block_out_tmp;
+
+always @ (posedge clk )
+if (rst)
+begin
+    block_out[0] <= 32'b0;
+    block_out[1] <= 32'b0;
+    block_out[2] <= 32'b0;
+    block_out[3] <= 32'b0;
+    block_out[4] <= 32'b0;
+    block_out[5] <= 32'b0;
+    block_out[6] <= 32'b0;
+    block_out[7] <= 32'b0;
+    block_out_tmp <= 32'b0;
+end
+else if (out_stg3_valid_q)
+begin
+    if (out_stg3_idx_q == 3'd3)
+    begin
+        block_out[0] <= ((o_t0 + o_t7) >>> OUT_SHIFT);
+        block_out_tmp <= ((o_t0 - o_t7) >>> OUT_SHIFT); // block_out[7]
+        block_out[3] <= ((o_t3 + o_t4) >>> OUT_SHIFT);
+        block_out[4] <= ((o_t3 - o_t4) >>> OUT_SHIFT);
+    end
+
+    if (out_stg3_idx_q == 3'd6)
+        block_out[7] <= block_out_tmp;
+
+    if (out_stg3_idx_q == 3'd7)
+    begin
+        block_out[2] <= ((o_t2 + o_s5) >>> OUT_SHIFT);
+        block_out[5] <= ((o_t2 - o_s5) >>> OUT_SHIFT);
+        block_out[1] <= ((o_t1 + o_s6) >>> OUT_SHIFT);
+        block_out[6] <= ((o_t1 - o_s6) >>> OUT_SHIFT);
+    end
+end
+
+reg [7:0] valid_q;
+
+always @ (posedge clk )
+if (rst)
+    valid_q  <= 8'b0;
+else if (img_start_i)
+    valid_q  <= 8'b0;
+else
+    valid_q <= {valid_q[6:0], out_stg3_valid_q};
+
+reg [5:0] ptr_q;
+
+always @ (posedge clk )
+if (rst)
+    ptr_q <= 6'd0;
+else if (img_start_i)
+    ptr_q <= 6'd0;
+else if (outport_valid_o)
+    ptr_q <= ptr_q + 6'd1;
+
+assign outport_valid_o = valid_q[6];
+assign outport_data_o  = block_out[ptr_q[2:0]];
+
+assign outport_idx_o   = ptr_q;
+
+
+
+endmodule
+//-----------------------------------------------------------------
+//                      Baseline JPEG Decoder
+//                             V0.1
+//                       Ultra-Embedded.com
+//                        Copyright 2020
+//
+//                   admin@ultra-embedded.com
+//-----------------------------------------------------------------
+//                      License: Apache 2.0
+// This IP can be freely used in commercial projects, however you may
+// want access to unreleased materials such as verification environments,
+// or test vectors, as well as changes to the IP for integration purposes.
+// If this is the case, contact the above address.
+// I am interested to hear how and where this IP is used, so please get
+// in touch!
+//-----------------------------------------------------------------
+// Copyright 2020 Ultra-Embedded.com
+// 
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+// 
+//     http://www.apache.org/licenses/LICENSE-2.0
+// 
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//-----------------------------------------------------------------
+
+module jpeg_idct_transpose
+(
+    // Inputs
+     input           clk
+    ,input           rst
+    ,input           img_start_i
+    ,input           img_end_i
+    ,input           inport_valid_i
+    ,input  [ 31:0]  inport_data_i
+    ,input  [  5:0]  inport_idx_i
+    ,input           outport_ready_i
+
+    // Outputs
+    ,output          inport_accept_o
+    ,output          outport_valid_o
+    ,output [ 31:0]  outport_data0_o
+    ,output [ 31:0]  outport_data1_o
+    ,output [ 31:0]  outport_data2_o
+    ,output [ 31:0]  outport_data3_o
+    ,output [  2:0]  outport_idx_o
+);
+
+
+
+reg         block_wr_q;
+reg         block_rd_q;
+reg [5:0]   rd_idx_q;
+reg [3:0]   rd_addr_q;
+
+wire [4:0]  wr_ptr_w = {block_wr_q, inport_idx_i[3:0]};
+
+wire [31:0] outport_data0_w;
+wire [31:0] outport_data1_w;
+wire [31:0] outport_data2_w;
+wire [31:0] outport_data3_w;
+
+wire wr0_w = inport_valid_i && inport_accept_o && (inport_idx_i[5:4] == 2'd0);
+wire wr1_w = inport_valid_i && inport_accept_o && (inport_idx_i[5:4] == 2'd1);
+wire wr2_w = inport_valid_i && inport_accept_o && (inport_idx_i[5:4] == 2'd2);
+wire wr3_w = inport_valid_i && inport_accept_o && (inport_idx_i[5:4] == 2'd3);
+
+jpeg_idct_transpose_ram
+u_ram0
+(
+     .clk0_i(clk)
+    ,.rst0_i(rst)
+    ,.clk1_i(clk)
+    ,.rst1_i(rst)
+
+    ,.addr0_i(wr_ptr_w)
+    ,.data0_i(inport_data_i)
+    ,.wr0_i(wr0_w)
+    ,.data0_o()
+
+    ,.addr1_i({block_rd_q, rd_addr_q})
+    ,.data1_i(32'b0)
+    ,.wr1_i(1'b0)
+    ,.data1_o(outport_data0_w)
+);
+
+jpeg_idct_transpose_ram
+u_ram1
+(
+     .clk0_i(clk)
+    ,.rst0_i(rst)
+    ,.clk1_i(clk)
+    ,.rst1_i(rst)
+
+    ,.addr0_i(wr_ptr_w)
+    ,.data0_i(inport_data_i)
+    ,.wr0_i(wr1_w)
+    ,.data0_o()
+
+    ,.addr1_i({block_rd_q, rd_addr_q})
+    ,.data1_i(32'b0)
+    ,.wr1_i(1'b0)
+    ,.data1_o(outport_data1_w)
+);
+
+jpeg_idct_transpose_ram
+u_ram2
+(
+     .clk0_i(clk)
+    ,.rst0_i(rst)
+    ,.clk1_i(clk)
+    ,.rst1_i(rst)
+
+    ,.addr0_i(wr_ptr_w)
+    ,.data0_i(inport_data_i)
+    ,.wr0_i(wr2_w)
+    ,.data0_o()
+
+    ,.addr1_i({block_rd_q, rd_addr_q})
+    ,.data1_i(32'b0)
+    ,.wr1_i(1'b0)
+    ,.data1_o(outport_data2_w)
+);
+
+jpeg_idct_transpose_ram
+u_ram3
+(
+     .clk0_i(clk)
+    ,.rst0_i(rst)
+    ,.clk1_i(clk)
+    ,.rst1_i(rst)
+
+    ,.addr0_i(wr_ptr_w)
+    ,.data0_i(inport_data_i)
+    ,.wr0_i(wr3_w)
+    ,.data0_o()
+
+    ,.addr1_i({block_rd_q, rd_addr_q})
+    ,.data1_i(32'b0)
+    ,.wr1_i(1'b0)
+    ,.data1_o(outport_data3_w)
+);
+
+//-----------------------------------------------------------------
+// Input Buffer
+//-----------------------------------------------------------------
+reg [1:0] block_ready_q;
+
+always @ (posedge clk )
+if (rst)
+begin
+    block_ready_q     <= 2'b0;
+    block_wr_q        <= 1'b0;
+    block_rd_q        <= 1'b0;
+end
+else if (img_start_i)
+begin
+    block_ready_q     <= 2'b0;
+    block_wr_q        <= 1'b0;
+    block_rd_q        <= 1'b0;
+end
+else
+begin
+    if (inport_valid_i && inport_idx_i == 6'd63 && inport_accept_o)
+    begin
+        block_ready_q[block_wr_q] <= 1'b1;
+        block_wr_q                <= ~block_wr_q;
+    end
+
+    if (outport_valid_o && rd_idx_q[5:0] == 6'd63)
+    begin
+        block_ready_q[block_rd_q] <= 1'b0;
+        block_rd_q <= ~block_rd_q;
+    end
+end
+
+assign inport_accept_o = ~block_ready_q[block_wr_q];
+
+//-----------------------------------------------------------------
+// FSM
+//-----------------------------------------------------------------
+localparam STATE_W           = 2;
+localparam STATE_IDLE        = 2'd0;
+localparam STATE_SETUP       = 2'd1;
+localparam STATE_ACTIVE      = 2'd2;
+
+reg [STATE_W-1:0] state_q;
+reg [STATE_W-1:0] next_state_r;
+
+always @ *
+begin
+    next_state_r = state_q;
+
+    case (state_q)
+    STATE_IDLE:
+    begin
+        if (block_ready_q[block_rd_q] && outport_ready_i)
+            next_state_r = STATE_SETUP;
+    end
+    STATE_SETUP:
+    begin
+        next_state_r = STATE_ACTIVE;
+    end
+    STATE_ACTIVE:
+    begin
+        if (outport_valid_o && rd_idx_q == 6'd63)
+            next_state_r = STATE_IDLE;
+    end
+    default: ;
+    endcase
+
+    if (img_start_i)
+        next_state_r = STATE_IDLE;
+end
+
+always @ (posedge clk )
+if (rst)
+    state_q <= STATE_IDLE;
+else
+    state_q <= next_state_r;
+
+
+... (showing lines 450-749 of 1381; use offset/limit for more)
+
+[ASSISTANT]
+  -> read_file(filename='starting_point.v', offset=750, limit=220)
+
+[TOOL RESULT]
+[Step 5/60]
+always @ (posedge clk )
+if (rst)
+    rd_idx_q <= 6'b0;
+else if (img_start_i)
+    rd_idx_q <= 6'b0;
+else if (state_q == STATE_ACTIVE)
+    rd_idx_q <= rd_idx_q + 6'd1;
+
+always @ (posedge clk )
+if (rst)
+    rd_addr_q <= 4'b0;
+else if (state_q == STATE_IDLE)
+    rd_addr_q <= 4'b0;
+else if (state_q == STATE_SETUP)
+    rd_addr_q <= 4'd8;
+else if (state_q == STATE_ACTIVE)
+begin
+    case (rd_idx_q[2:0])
+    3'd0: rd_addr_q <= rd_addr_q - 4'd8;
+    3'd1: rd_addr_q <= rd_addr_q + 4'd8;
+    3'd2: ;
+    3'd3: rd_addr_q <= rd_addr_q - 4'd8;
+    3'd4: rd_addr_q <= rd_addr_q + 4'd8;
+    3'd5: rd_addr_q <= rd_addr_q - 4'd8;
+    3'd6: rd_addr_q <= rd_addr_q + 4'd1;
+    3'd7: rd_addr_q <= rd_addr_q + 4'd8;
+    endcase
+end
+
+assign outport_valid_o = (state_q == STATE_ACTIVE);
+assign outport_idx_o   = rd_idx_q[2:0];
+assign outport_data0_o = outport_data0_w;
+assign outport_data1_o = outport_data1_w;
+assign outport_data2_o = outport_data2_w;
+assign outport_data3_o = outport_data3_w;
+
+
+endmodule
+//-----------------------------------------------------------------
+//                      Baseline JPEG Decoder
+//                             V0.1
+//                       Ultra-Embedded.com
+//                        Copyright 2020
+//
+//                   admin@ultra-embedded.com
+//-----------------------------------------------------------------
+//                      License: Apache 2.0
+// This IP can be freely used in commercial projects, however you may
+// want access to unreleased materials such as verification environments,
+// or test vectors, as well as changes to the IP for integration purposes.
+// If this is the case, contact the above address.
+// I am interested to hear how and where this IP is used, so please get
+// in touch!
+//-----------------------------------------------------------------
+// Copyright 2020 Ultra-Embedded.com
+// 
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+// 
+//     http://www.apache.org/licenses/LICENSE-2.0
+// 
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//-----------------------------------------------------------------
+
+module jpeg_idct_transpose_ram
+(
+    // Inputs
+     input           clk0_i
+    ,input           rst0_i
+    ,input  [  4:0]  addr0_i
+    ,input  [ 31:0]  data0_i
+    ,input           wr0_i
+    ,input           clk1_i
+    ,input           rst1_i
+    ,input  [  4:0]  addr1_i
+    ,input  [ 31:0]  data1_i
+    ,input           wr1_i
+
+    // Outputs
+    ,output [ 31:0]  data0_o
+    ,output [ 31:0]  data1_o
+);
+
+
+
+//-----------------------------------------------------------------
+// Dual Port RAM
+// Mode: Read First
+//-----------------------------------------------------------------
+/* verilator lint_off MULTIDRIVEN */
+reg [31:0]   ram [31:0] /*verilator public*/;
+/* verilator lint_on MULTIDRIVEN */
+
+reg [31:0] ram_read0_q;
+reg [31:0] ram_read1_q;
+
+
+// Synchronous write
+always @ (posedge clk0_i)
+begin
+    if (wr0_i)
+        ram[addr0_i][31:0] <= data0_i[31:0];
+
+    ram_read0_q <= ram[addr0_i];
+end
+
+always @ (posedge clk1_i)
+begin
+    if (wr1_i)
+        ram[addr1_i][31:0] <= data1_i[31:0];
+
+    ram_read1_q <= ram[addr1_i];
+end
+
+
+assign data0_o = ram_read0_q;
+assign data1_o = ram_read1_q;
+
+
+
+endmodule
+//-----------------------------------------------------------------
+//                      Baseline JPEG Decoder
+//                             V0.1
+//                       Ultra-Embedded.com
+//                        Copyright 2020
+//
+//                   admin@ultra-embedded.com
+//-----------------------------------------------------------------
+//                      License: Apache 2.0
+// This IP can be freely used in commercial projects, however you may
+// want access to unreleased materials such as verification environments,
+// or test vectors, as well as changes to the IP for integration purposes.
+// If this is the case, contact the above address.
+// I am interested to hear how and where this IP is used, so please get
+// in touch!
+//-----------------------------------------------------------------
+// Copyright 2020 Ultra-Embedded.com
+// 
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+// 
+//     http://www.apache.org/licenses/LICENSE-2.0
+// 
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//-----------------------------------------------------------------
+
+module jpeg_idct_y
+//-----------------------------------------------------------------
+// Params
+//-----------------------------------------------------------------
+#(
+     parameter OUT_SHIFT        = 15
+    ,parameter INPUT_WIDTH      = 32
+)
+//-----------------------------------------------------------------
+// Ports
+//-----------------------------------------------------------------
+(
+    // Inputs
+     input           clk
+    ,input           rst
+    ,input           img_start_i
+    ,input           img_end_i
+    ,input           inport_valid_i
+    ,input  [ 31:0]  inport_data0_i
+    ,input  [ 31:0]  inport_data1_i
+    ,input  [ 31:0]  inport_data2_i
+    ,input  [ 31:0]  inport_data3_i
+    ,input  [  2:0]  inport_idx_i
+
+    // Outputs
+    ,output          outport_valid_o
+    ,output [ 31:0]  outport_data_o
+    ,output [  5:0]  outport_idx_o
+);
+
+
+
+
+localparam [15:0] C1_16 = 4017; // cos( pi/16) x4096
+localparam [15:0] C2_16 = 3784; // cos(2pi/16) x4096
+localparam [15:0] C3_16 = 3406; // cos(3pi/16) x4096
+localparam [15:0] C4_16 = 2896; // cos(4pi/16) x4096
+localparam [15:0] C5_16 = 2276; // cos(5pi/16) x4096
+localparam [15:0] C6_16 = 1567; // cos(6pi/16) x4096
+localparam [15:0] C7_16 = 799;  // cos(7pi/16) x4096
+
+wire signed [31:0] block_in_0_1 = inport_data0_i;
+wire signed [31:0] block_in_2_3 = inport_data1_i;
+wire signed [31:0] block_in_4_5 = inport_data2_i;
+wire signed [31:0] block_in_6_7 = inport_data3_i;
+
+//-----------------------------------------------------------------
+// IDCT
+//-----------------------------------------------------------------
+reg signed [31:0] i0;
+reg signed [31:0] mul0_a;
+reg signed [31:0] mul0_b;
+reg signed [31:0] mul1_a;
+reg signed [31:0] mul1_b;
+reg signed [31:0] mul2_a;
+reg signed [31:0] mul2_b;
+reg signed [31:0] mul3_a;
+reg signed [31:0] mul3_b;
+reg signed [31:0] mul4_a;
+reg signed [31:0] mul4_b;
+
+always @ (posedge clk )
+if (rst)
+
+... (showing lines 750-969 of 1381; use offset/limit for more)
+
+[ASSISTANT]
+  -> read_file(filename='starting_point.v', offset=970, limit=411)
+
+[TOOL RESULT]
+[Step 6/60]
+begin
+    i0     <= 32'b0;
+    mul0_a <= 32'b0;
+    mul0_b <= 32'b0;
+    mul1_a <= 32'b0;
+    mul1_b <= 32'b0;
+    mul2_a <= 32'b0;
+    mul2_b <= 32'b0;
+    mul3_a <= 32'b0;
+    mul3_b <= 32'b0;
+    mul4_a <= 32'b0;
+    mul4_b <= 32'b0;
+end
+else
+begin
+    /* verilator lint_off WIDTH */
+    case (inport_idx_i)
+    3'd0:
+    begin
+        i0     <= block_in_0_1 + block_in_4_5;
+        mul0_a <= block_in_2_3;
+        mul0_b <= C2_16;
+        mul1_a <= block_in_6_7;
+        mul1_b <= C6_16;
+    end
+    3'd1:
+    begin
+        mul0_a <= block_in_0_1;
+        mul0_b <= C1_16;
+        mul1_a <= block_in_6_7;
+        mul1_b <= C7_16;
+        mul2_a <= block_in_4_5;
+        mul2_b <= C5_16;
+        mul3_a <= block_in_2_3;
+        mul3_b <= C3_16;
+        mul4_a <= i0;
+        mul4_b <= C4_16;
+    end
+    3'd2:
+    begin
+        i0     <= block_in_0_1 - block_in_4_5;
+    end
+    3'd3:
+    begin
+        mul0_a <= block_in_0_1;
+        mul0_b <= C7_16;
+        mul1_a <= block_in_6_7;
+        mul1_b <= C1_16;
+        mul2_a <= block_in_4_5;
+        mul2_b <= C3_16;
+        mul3_a <= block_in_2_3;
+        mul3_b <= C5_16;
+    end
+    3'd4:
+    begin
+        mul0_a <= block_in_0_1;
+        mul0_b <= C7_16;
+        mul1_a <= block_in_6_7;
+        mul1_b <= C1_16;
+        mul2_a <= block_in_4_5;
+        mul2_b <= C3_16;
+        mul3_a <= block_in_2_3;
+        mul3_b <= C5_16;
+    end
+    3'd5:
+    begin
+        mul0_a <= block_in_2_3;
+        mul0_b <= C6_16;
+        mul1_a <= block_in_6_7;
+        mul1_b <= C2_16;
+        mul4_a <= i0;
+        mul4_b <= C4_16;
+    end
+    default:
+        ;
+    endcase
+    /* verilator lint_on WIDTH */
+end
+
+reg signed [31:0] mul0_q;
+reg signed [31:0] mul1_q;
+reg signed [31:0] mul2_q;
+reg signed [31:0] mul3_q;
+reg signed [31:0] mul4_q;
+
+always @ (posedge clk )
+if (rst)
+begin
+    mul0_q <= 32'b0;
+    mul1_q <= 32'b0;
+    mul2_q <= 32'b0;
+    mul3_q <= 32'b0;
+    mul4_q <= 32'b0;
+end
+else
+begin
+    mul0_q <= mul0_a * mul0_b;
+    mul1_q <= mul1_a * mul1_b;
+    mul2_q <= mul2_a * mul2_b;
+    mul3_q <= mul3_a * mul3_b;
+    mul4_q <= mul4_a * mul4_b;
+end
+
+reg signed [31:0] mul0;
+reg signed [31:0] mul1;
+reg signed [31:0] mul2;
+reg signed [31:0] mul3;
+reg signed [31:0] mul4;
+
+always @ (posedge clk )
+if (rst)
+begin
+    mul0 <= 32'b0;
+    mul1 <= 32'b0;
+    mul2 <= 32'b0;
+    mul3 <= 32'b0;
+    mul4 <= 32'b0;
+end
+else
+begin
+    mul0 <= mul0_q;
+    mul1 <= mul1_q;
+    mul2 <= mul2_q;
+    mul3 <= mul3_q;
+    mul4 <= mul4_q;
+end
+
+reg        out_stg0_valid_q;
+reg [2:0]  out_stg0_idx_q;
+
+always @ (posedge clk )
+if (rst)
+begin
+    out_stg0_valid_q <= 1'b0;
+    out_stg0_idx_q   <= 3'b0;
+end
+else
+begin
+    out_stg0_valid_q <= inport_valid_i;
+    out_stg0_idx_q   <= inport_idx_i;
+end
+
+reg        out_stg1_valid_q;
+reg [2:0]  out_stg1_idx_q;
+
+always @ (posedge clk )
+if (rst)
+begin
+    out_stg1_valid_q <= 1'b0;
+    out_stg1_idx_q   <= 3'b0;
+end
+else
+begin
+    out_stg1_valid_q <= out_stg0_valid_q;
+    out_stg1_idx_q   <= out_stg0_idx_q;
+end
+
+reg        out_stg2_valid_q;
+reg [2:0]  out_stg2_idx_q;
+
+always @ (posedge clk )
+if (rst)
+begin
+    out_stg2_valid_q <= 1'b0;
+    out_stg2_idx_q   <= 3'b0;
+end
+else
+begin
+    out_stg2_valid_q <= out_stg1_valid_q;
+    out_stg2_idx_q   <= out_stg1_idx_q;
+end
+
+reg signed [31:0] o_s5;
+reg signed [31:0] o_s6;
+reg signed [31:0] o_s7;
+reg signed [31:0] o_t0;
+reg signed [31:0] o_t1;
+reg signed [31:0] o_t2;
+reg signed [31:0] o_t3;
+reg signed [31:0] o_t4;
+reg signed [31:0] o_t5;
+reg signed [31:0] o_t6;
+reg signed [31:0] o_t7;
+reg signed [31:0] o_t6_5;
+reg signed [31:0] o_t5_6;
+
+always @ (posedge clk )
+if (rst)
+begin
+    o_s5   <= 32'b0;
+    o_s6   <= 32'b0;
+    o_s7   <= 32'b0;
+    o_t0   <= 32'b0;
+    o_t1   <= 32'b0;
+    o_t2   <= 32'b0;
+    o_t3   <= 32'b0;
+    o_t4   <= 32'b0;
+    o_t5   <= 32'b0;
+    o_t6   <= 32'b0;
+    o_t7   <= 32'b0;
+    o_t6_5 <= 32'b0;
+    o_t5_6 <= 32'b0;
+end
+else
+begin
+    case (out_stg2_idx_q)
+    3'd0:
+    begin
+        o_t3 <= mul0 + mul1; // s3
+    end
+    3'd1:
+    begin
+        o_s7 <= mul0 + mul1;
+        o_s6 <= mul2 + mul3;
+        o_t0 <= mul4;        // s0
+    end
+    3'd2:
+    begin
+        o_t0 <= o_t0 + o_t3; // t0
+        o_t3 <= o_t0 - o_t3; // t3
+        o_t7 <= o_s6 + o_s7;
+    end
+    3'd3:
+    begin
+        o_t4 <= (mul0 - mul1) + (mul2 - mul3);
+    end
+    3'd4:
+    begin
+        o_t0 <= mul0 - mul1; // s4
+        o_s5 <= mul2 - mul3;    
+    end
+    3'd5:
+    begin
+        o_t3 <= mul0 - mul1; // s2
+        o_t4 <= mul4; // s1
+        o_t5 <= o_t0 - o_s5;
+        o_t6 <= o_s7 - o_s6;
+    end
+    3'd6:
+    begin
+        o_t1 <= o_t4 + o_t3;
+        o_t2 <= o_t4 - o_t3;
+        o_t6_5 <= o_t6 - o_t5;
+        o_t5_6 <= o_t5 + o_t6;
+    end
+    default:
+    begin
+        o_s5 <= (o_t6_5 * 181) / 256; // 1/sqrt(2)
+        o_s6 <= (o_t5_6 * 181) / 256; // 1/sqrt(2)
+    end
+    endcase
+end
+
+reg        out_stg3_valid_q;
+reg [2:0]  out_stg3_idx_q;
+
+always @ (posedge clk )
+if (rst)
+begin
+    out_stg3_valid_q <= 1'b0;
+    out_stg3_idx_q   <= 3'b0;
+end
+else
+begin
+    out_stg3_valid_q <= out_stg2_valid_q;
+    out_stg3_idx_q   <= out_stg2_idx_q;
+end
+
+reg signed [31:0] block_out[0:7];
+reg signed [31:0] block_out_tmp;
+
+always @ (posedge clk )
+if (rst)
+begin
+    block_out[0] <= 32'b0;
+    block_out[1] <= 32'b0;
+    block_out[2] <= 32'b0;
+    block_out[3] <= 32'b0;
+    block_out[4] <= 32'b0;
+    block_out[5] <= 32'b0;
+    block_out[6] <= 32'b0;
+    block_out[7] <= 32'b0;
+    block_out_tmp <= 32'b0;
+end
+else if (out_stg3_valid_q)
+begin
+    if (out_stg3_idx_q == 3'd3)
+    begin
+        block_out[0] <= ((o_t0 + o_t7) >>> OUT_SHIFT);
+        block_out_tmp <= ((o_t0 - o_t7) >>> OUT_SHIFT); // block_out[7]
+        block_out[3] <= ((o_t3 + o_t4) >>> OUT_SHIFT);
+        block_out[4] <= ((o_t3 - o_t4) >>> OUT_SHIFT);
+    end
+
+    if (out_stg3_idx_q == 3'd6)
+        block_out[7] <= block_out_tmp;
+
+    if (out_stg3_idx_q == 3'd7)
+    begin
+        block_out[2] <= ((o_t2 + o_s5) >>> OUT_SHIFT);
+        block_out[5] <= ((o_t2 - o_s5) >>> OUT_SHIFT);
+        block_out[1] <= ((o_t1 + o_s6) >>> OUT_SHIFT);
+        block_out[6] <= ((o_t1 - o_s6) >>> OUT_SHIFT);
+    end
+end
+
+reg [7:0] valid_q;
+
+always @ (posedge clk )
+if (rst)
+    valid_q  <= 8'b0;
+else if (img_start_i)
+    valid_q  <= 8'b0;
+else
+    valid_q <= {valid_q[6:0], out_stg3_valid_q};
+
+reg [5:0] ptr_q;
+
+always @ (posedge clk )
+if (rst)
+    ptr_q <= 6'd0;
+else if (img_start_i)
+    ptr_q <= 6'd0;
+else if (outport_valid_o)
+    ptr_q <= ptr_q + 6'd1;
+
+assign outport_valid_o = valid_q[6];
+assign outport_data_o  = block_out[ptr_q[2:0]];
+
+
+
+function [5:0] ptr_conv;
+    input [5:0] idx;
+    reg [5:0] out_idx;
+begin
+    case (idx)
+    6'd0:  out_idx = 6'd0;
+    6'd1:  out_idx = 6'd8;
+    6'd2:  out_idx = 6'd16;
+    6'd3:  out_idx = 6'd24;
+    6'd4:  out_idx = 6'd32;
+    6'd5:  out_idx = 6'd40;
+    6'd6:  out_idx = 6'd48;
+    6'd7:  out_idx = 6'd56;
+    6'd8:  out_idx = 6'd1;
+    6'd9:  out_idx = 6'd9;
+    6'd10:  out_idx = 6'd17;
+    6'd11:  out_idx = 6'd25;
+    6'd12:  out_idx = 6'd33;
+    6'd13:  out_idx = 6'd41;
+    6'd14:  out_idx = 6'd49;
+    6'd15:  out_idx = 6'd57;
+    6'd16:  out_idx = 6'd2;
+    6'd17:  out_idx = 6'd10;
+    6'd18:  out_idx = 6'd18;
+    6'd19:  out_idx = 6'd26;
+    6'd20:  out_idx = 6'd34;
+    6'd21:  out_idx = 6'd42;
+    6'd22:  out_idx = 6'd50;
+    6'd23:  out_idx = 6'd58;
+    6'd24:  out_idx = 6'd3;
+    6'd25:  out_idx = 6'd11;
+    6'd26:  out_idx = 6'd19;
+    6'd27:  out_idx = 6'd27;
+    6'd28:  out_idx = 6'd35;
+    6'd29:  out_idx = 6'd43;
+    6'd30:  out_idx = 6'd51;
+    6'd31:  out_idx = 6'd59;
+    6'd32:  out_idx = 6'd4;
+    6'd33:  out_idx = 6'd12;
+    6'd34:  out_idx = 6'd20;
+    6'd35:  out_idx = 6'd28;
+    6'd36:  out_idx = 6'd36;
+    6'd37:  out_idx = 6'd44;
+    6'd38:  out_idx = 6'd52;
+    6'd39:  out_idx = 6'd60;
+    6'd40:  out_idx = 6'd5;
+    6'd41:  out_idx = 6'd13;
+    6'd42:  out_idx = 6'd21;
+    6'd43:  out_idx = 6'd29;
+    6'd44:  out_idx = 6'd37;
+    6'd45:  out_idx = 6'd45;
+    6'd46:  out_idx = 6'd53;
+    6'd47:  out_idx = 6'd61;
+    6'd48:  out_idx = 6'd6;
+    6'd49:  out_idx = 6'd14;
+    6'd50:  out_idx = 6'd22;
+    6'd51:  out_idx = 6'd30;
+    6'd52:  out_idx = 6'd38;
+    6'd53:  out_idx = 6'd46;
+    6'd54:  out_idx = 6'd54;
+    6'd55:  out_idx = 6'd62;
+    6'd56:  out_idx = 6'd7;
+    6'd57:  out_idx = 6'd15;
+    6'd58:  out_idx = 6'd23;
+    6'd59:  out_idx = 6'd31;
+    6'd60:  out_idx = 6'd39;
+    6'd61:  out_idx = 6'd47;
+    6'd62:  out_idx = 6'd55;
+    default:  out_idx = 6'd63;
+    endcase
+
+    ptr_conv = out_idx;
+end
+endfunction
+
+
+assign outport_idx_o   = ptr_conv(ptr_q);
+
+
+
+
+... (showing lines 970-1380 of 1381; use offset/limit for more)
+
+[ASSISTANT]
+  -> run_evaluation(filename='starting_point.v')
+
+[TOOL RESULT]
+[Step 7/60]
+=== Evaluation Result ===
+Correctness: PASS
+  Lint: OK
+  Sim:  OK
+  Checks (fails/tot): 0/20672
+Cost: OK
+  area_delay_product: 9496575.05048669
+  Metrics:
+    area_delay_product: 9496575.05048669
+    delay: 2222.1023
+    area: 4273.689402367609
+    power_probabilistic_fixed_clock: 0.0305
+    target_delay: 500.0
+    worst_slack: -1728.33
+  Worst timing path:
+    Startpoint: u_transpose.rd_addr_q_$_NOT__Y_A_DFFHQNx1_ASAP7_75t_R_QN
+                (rising edge-triggered flip-flop clocked by clk)
+    Endpoint: u_transpose.u_ram0.ram_read1_q_$_NOT__Y_12_A_DFFHQNx1_ASAP7_75t_R_QN
+              (rising edge-triggered flip-flop clocked by clk)
+    Path Group: clk
+    Path Type: max
+    
+      Delay    Time   Description
+    ---------------------------------------------------------
+       0.00    0.00   clock clk (rise edge)
+       0.00    0.00   clock network delay (ideal)
+       0.00    0.00 ^ u_transpose.rd_addr_q_$_NOT__Y_A_DFFHQNx1_ASAP7_75t_R_QN/CLK (DFFHQNx1_ASAP7_75t_R)
+    1446.63 1446.63 ^ u_transpose.rd_addr_q_$_NOT__Y_A_DFFHQNx1_ASAP7_75t_R_QN/QN (DFFHQNx1_ASAP7_75t_R)
+     340.68 1787.31 v _40682_/Y (INVxp33_ASAP7_75t_R)
+     105.33 1892.64 ^ _40693_/Y (NAND2xp5_ASAP7_75t_R)
+      54.99 1947.63 ^ _40807_/Y (HB1xp67_ASAP7_75t_R)
+      51.78 1999.41 ^ _41298_/Y (HB1xp67_ASAP7_75t_R)
+      21.92 2021.33 v _43617_/Y (OAI22xp33_ASAP7_75t_R)
+      18.02 2039.35 ^ _43618_/Y (NOR2xp33_ASAP7_75t_R)
+      36.13 2075.48 v _43619_/Y (A2O1A1Ixp33_ASAP7_75t_R)
+      62.26 2137.74 ^ _43620_/Y (OAI211xp5_ASAP7_75t_R)
+      23.31 2161.05 v _43621_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      38.02 2199.06 v _43622_/Y (AO21x1_ASAP7_75t_R)
+      23.04 2222.10 v _43623_/Y (HB1xp67_ASAP7_75t_R)
+       0.00 2222.10 v u_transpose.u_ram0.ram_read1_q_$_NOT__Y_12_A_DFFHQNx1_ASAP7_75t_R_QN/D (DFFHQNx1_ASAP7_75t_R)
+            2222.10   data arrival time
+    
+     500.00  500.00   clock clk (rise edge)
+       0.00  500.00   clock network delay (ideal)
+       0.00  500.00   clock reconvergence pessimism
+             500.00 ^ u_transpose.u_ram0.ram_read1_q_$_NOT__Y_12_A_DFFHQNx1_ASAP7_75t_R_QN/CLK (DFFHQNx1_ASAP7_75t_R)
+      -6.22  493.78   library setup time
+             493.78   data required time
+    ---------------------------------------------------------
+             493.78   data required time
+            -2222.10   data arrival time
+    ---------------------------------------------------------
+            -1728.33   slack (VIOLATED)
+
+Best so far: 9496575.05048669 area_delay_product (eval 1)
+
+[ASSISTANT]
+I have a correct baseline. The critical path is the transpose RAM's 32:1 read mux (2222 ps). I'll replace the transpose storage with shift-register banks so reads need only a small mux, while preserving the exact control schedule.
+  -> apply_diff(filename='starting_point.v', diff="--- a/starting_point.v\n+++ b/starting_point.v\n@@\n-wire [4:0]  wr_ptr_w = {block_wr_q, inport_idx_i[3:0]};\n-\n-wire [31:0] outport_data0_w;\n-wire [31:0] outport_data1_w;\n-wire [31:0] outport_data2_w;\n-wire [31:0] outport_data3_w;\n-\n wire wr0_w = inport_valid_i && inport_accept_o && (inport_idx_i[5:4] == 2'd0);\n wire wr1_w = inport_valid_i && inport_accept_o && (inport_idx_i[5:4] == 2'd1);\n wire wr2_w = inport_valid_i && inport_accept_o && (inport_idx_i[5:4] == 2'd2);\n wire wr3_w = inport_valid_i && inport_accept_o && (inport_idx_i[5:4] == 2'd3);\n-\n-jpeg_idct_transpose_ram\n-u_ram0\n-(\n-     .clk0_i(clk)\n-    ,.rst0_i(rst)\n-    ,.clk1_i(clk)\n-    ,.rst1_i(rst)\n-\n-    ,.addr0_i(wr_ptr_w)\n-    ,.data0_i(inport_data_i)\n-    ,.wr0_i(wr0_w)\n-    ,.data0_o()\n-\n-    ,.addr1_i({block_rd_q, rd_addr_q})\n-    ,.data1_i(32'b0)\n-    ,.wr1_i(1'b0)\n-    ,.data1_o(outport_data0_w)\n-);\n-\n-jpeg_idct_transpose_ram\n-u_ram1\n-(\n-     .clk0_i(clk)\n-    ,.rst0_i(rst)\n-    ,.clk1_i(clk)\n-    ,.rst1_i(rst)\n-\n-    ,.addr0_i(wr_ptr_w)\n-    ,.data0_i(inport_data_i)\n-    ,.wr0_i(wr1_w)\n-    ,.data0_o()\n-\n-    ,.addr1_i({block_rd_q, rd_addr_q})\n-    ,.data1_i(32'b0)\n-    ,.wr1_i(1'b0)\n-    ,.data1_o(outport_data1_w)\n-);\n-\n-jpeg_idct_transpose_ram\n-u_ram2\n-(\n-     .clk0_i(clk)\n-    ,.rst0_i(rst)\n-    ,.clk1_i(clk)\n-    ,.rst1_i(rst)\n-\n-    ,.addr0_i(wr_ptr_w)\n-    ,.data0_i(inport_data_i)\n-    ,.wr0_i(wr2_w)\n-    ,.data0_o()\n-\n-    ,.addr1_i({block_rd_q, rd_addr_q})\n-    ,.data1_i(32'b0)\n-    ,.wr1_i(1'b0)\n-    ,.data1_o(outport_data2_w)\n-);\n-\n-jpeg_idct_transpose_ram\n-u_ram3\n-(\n-     .clk0_i(clk)\n-    ,.rst0_i(rst)\n-    ,.clk1_i(clk)\n-    ,.rst1_i(rst)\n-\n-    ,.addr0_i(wr_ptr_w)\n-    ,.data0_i(inport_data_i)\n-    ,.wr0_i(wr3_w)\n-    ,.data0_o()\n-\n-    ,.addr1_i({block_rd_q, rd_addr_q})\n-    ,.data1_i(32'b0)\n-    ,.wr1_i(1'b0)\n-    ,.data1_o(outport_data3_w)\n-);\n \n //-----------------------------------------------------------------\n // Input Buffer")
+
+[TOOL RESULT]
+[Step 8/60]
+Error applying diff: patch: **** Only garbage was found in the patch input.
+
+
+[ASSISTANT]
+  -> read_file(filename='tb.sv', limit=250)
+
+[TOOL RESULT]
+[Step 9/60]
+// Self-checking testbench for jpeg_idct_2d — the full 8x8 2-D IDCT
+// (x-pass -> transpose -> y-pass) of ultraembedded/core_jpeg.
+// Reads vectors.dat: one line per 8x8 block = 64 input coefficients (16-bit
+// signed, 4 hex digits, row-major c[row][col]) followed by 64 expected outputs
+// (32-bit, 8 hex digits, in ROW-MAJOR pixel order — outputs are matched via
+// outport_idx_o, which labels each streamed value with its row-major position).
+//
+// Drive protocol: identical to the jpeg_idct_x benchmark (the upstream block
+// serializer's fixed schedule): per row 8 back-to-back valid beats idx=0..7,
+// EVEN coefficient set (c0,c2,c4,c6) at idx in {0,2,5,7}, ODD set (c1,c3,c5,c7)
+// at idx in {1,3,4,6}; 8 rows back-to-back per 64-beat block; >= 2 idle cycles
+// between blocks (valid=0, idx=0, data=0).
+//
+// Output contract (fixed schedule): 64 values per block streamed on
+// outport_valid_o; the k-th value of a block carries
+// outport_idx_o == {k[2:0], k[5:3]} (the y-pass un-transpose permutation) and
+// must equal the expected output at that row-major position. Comparison is
+// EXACT (integer outputs).
+module tb;
+  int total_checks;
+  int total_errors;
+
+  logic        clk;
+  logic        rst;
+  logic        img_start;
+  logic        inport_valid;
+  logic [15:0] inport_data0, inport_data1, inport_data2, inport_data3;
+  logic [2:0]  inport_idx;
+  logic        outport_valid;
+  logic [31:0] outport_data;
+  logic [5:0]  outport_idx;
+
+  jpeg_idct_2d dut (
+    .clk(clk), .rst(rst),
+    .img_start_i(img_start), .img_end_i(1'b0),
+    .inport_valid_i(inport_valid),
+    .inport_data0_i(inport_data0), .inport_data1_i(inport_data1),
+    .inport_data2_i(inport_data2), .inport_data3_i(inport_data3),
+    .inport_idx_i(inport_idx),
+    .outport_valid_o(outport_valid),
+    .outport_data_o(outport_data),
+    .outport_idx_o(outport_idx)
+  );
+
+  initial clk = 1'b0;
+  always #5 clk = ~clk;
+
+  // ---- load vectors.dat: flat token stream, 128 tokens per block ----------
+  localparam MAX_BLOCKS = 1024;
+  logic [15:0] coeffs [0:MAX_BLOCKS*64-1];
+  logic [31:0] expy   [0:MAX_BLOCKS*64-1];
+  int num_blocks;
+
+  task automatic load_vectors;
+    int fd, rc, n;
+    logic [31:0] tok;
+    logic [31:0] flat [0:MAX_BLOCKS*128-1];
+    fd = $fopen("vectors.dat", "r");
+    if (fd == 0) begin
+      $display("ERROR: cannot open vectors.dat");
+      $fatal(1);
+    end
+    n = 0;
+    while (!$feof(fd)) begin
+      rc = $fscanf(fd, "%h", tok);
+      if (rc == 1) begin
+        flat[n] = tok;
+        n = n + 1;
+      end
+    end
+    $fclose(fd);
+    num_blocks = n / 128;
+    if (num_blocks * 128 != n)
+      $display("WARNING: %0d trailing tokens ignored", n - num_blocks * 128);
+    for (int b = 0; b < num_blocks; b++)
+      for (int i = 0; i < 64; i++) begin
+        coeffs[b*64+i] = flat[b*128+i][15:0];
+        expy[b*64+i]   = flat[b*128+64+i];
+      end
+  endtask
+
+  // ---- output checker -------------------------------------------------------
+  int out_cnt;
+  bit checking;
+  logic [5:0] k;
+
+  always @(posedge clk) begin
+    #1;
+    if (checking && outport_valid) begin
+      total_checks = total_checks + 1;
+      k = out_cnt % 64;
+      if (outport_idx !== {k[2:0], k[5:3]}) begin
+        $display("TB_ERROR block=%0d out=%0d idx=%0d expected_idx=%0d",
+                 out_cnt / 64, out_cnt % 64, outport_idx, {k[2:0], k[5:3]});
+        total_errors = total_errors + 1;
+      end
+      if (outport_data !== expy[(out_cnt / 64) * 64 + outport_idx]) begin
+        $display("TB_ERROR block=%0d pos=%0d expected_y=%08x actual_y=%08x",
+                 out_cnt / 64, outport_idx, expy[(out_cnt / 64) * 64 + outport_idx],
+                 outport_data);
+        total_errors = total_errors + 1;
+      end
+`ifdef DUMP_Y
+      $display("Y %02x %08x", outport_idx, outport_data);
+`endif
+      out_cnt = out_cnt + 1;
+    end
+  end
+
+  // ---- driver ----------------------------------------------------------------
+  task automatic drive_beat(input logic valid, input logic [2:0] kk,
+                            input logic [15:0] d0, d1, d2, d3);
+    @(negedge clk);
+    inport_valid = valid;
+    inport_idx   = kk;
+    inport_data0 = d0;
+    inport_data1 = d1;
+    inport_data2 = d2;
+    inport_data3 = d3;
+  endtask
+
+  initial begin
+    total_checks = 0;
+    total_errors = 0;
+    out_cnt = 0;
+    checking = 0;
+    rst = 1;
+    img_start = 0;
+    inport_valid = 0;
+    inport_idx = 0;
+    inport_data0 = 0; inport_data1 = 0; inport_data2 = 0; inport_data3 = 0;
+
+    load_vectors();
+
+    repeat (4) @(negedge clk);
+    rst = 0;
+    @(negedge clk);
+    img_start = 1;             // one-cycle image-start pulse
+    @(negedge clk);
+    img_start = 0;
+    checking = 1;
+
+    for (int b = 0; b < num_blocks; b++) begin
+      for (int r = 0; r < 8; r++) begin
+        for (int kb = 0; kb < 8; kb++) begin
+          if (kb == 0 || kb == 2 || kb == 5 || kb == 7)
+            drive_beat(1'b1, kb[2:0], coeffs[b*64+r*8+0], coeffs[b*64+r*8+2],
+                                      coeffs[b*64+r*8+4], coeffs[b*64+r*8+6]);
+          else
+            drive_beat(1'b1, kb[2:0], coeffs[b*64+r*8+1], coeffs[b*64+r*8+3],
+                                      coeffs[b*64+r*8+5], coeffs[b*64+r*8+7]);
+        end
+      end
+      // inter-block gap: >= 2 idle cycles (serializer IDLE+SETUP), varied a bit
+      repeat (2 + (b % 3)) drive_beat(1'b0, 3'd0, 16'd0, 16'd0, 16'd0, 16'd0);
+    end
+    drive_beat(1'b0, 3'd0, 16'd0, 16'd0, 16'd0, 16'd0);
+    repeat (400) @(negedge clk);  // flush x + transpose + y pipeline
+
+    if (out_cnt != num_blocks * 64) begin
+      $display("TB_ERROR missing outputs: got %0d, expected %0d", out_cnt, num_blocks * 64);
+      total_errors = total_errors + 1;
+    end
+    $display("TB_SUMMARY total=%0d errors=%0d", total_checks, total_errors);
+    if (total_errors != 0) $fatal(1, "FAIL");
+    $display("PASS");
+    $finish;
+  end
+endmodule
+
+
+[ASSISTANT]
+  -> read_file(filename='starting_point.v', offset=160, limit=40)
+
+[TOOL RESULT]
+[Step 10/60]
+localparam [15:0] C1_16 = 4017; // cos( pi/16) x4096
+localparam [15:0] C2_16 = 3784; // cos(2pi/16) x4096
+localparam [15:0] C3_16 = 3406; // cos(3pi/16) x4096
+localparam [15:0] C4_16 = 2896; // cos(4pi/16) x4096
+localparam [15:0] C5_16 = 2276; // cos(5pi/16) x4096
+localparam [15:0] C6_16 = 1567; // cos(6pi/16) x4096
+localparam [15:0] C7_16 = 799;  // cos(7pi/16) x4096
+
+wire signed [31:0] block_in_0_1 = {{16{inport_data0_i[15]}}, inport_data0_i};
+wire signed [31:0] block_in_2_3 = {{16{inport_data1_i[15]}}, inport_data1_i};
+wire signed [31:0] block_in_4_5 = {{16{inport_data2_i[15]}}, inport_data2_i};
+wire signed [31:0] block_in_6_7 = {{16{inport_data3_i[15]}}, inport_data3_i};
+
+//-----------------------------------------------------------------
+// IDCT
+//-----------------------------------------------------------------
+reg signed [31:0] i0;
+reg signed [31:0] mul0_a;
+reg signed [31:0] mul0_b;
+reg signed [31:0] mul1_a;
+reg signed [31:0] mul1_b;
+reg signed [31:0] mul2_a;
+reg signed [31:0] mul2_b;
+reg signed [31:0] mul3_a;
+reg signed [31:0] mul3_b;
+reg signed [31:0] mul4_a;
+reg signed [31:0] mul4_b;
+
+always @ (posedge clk )
+if (rst)
+begin
+    i0     <= 32'b0;
+    mul0_a <= 32'b0;
+    mul0_b <= 32'b0;
+    mul1_a <= 32'b0;
+    mul1_b <= 32'b0;
+    mul2_a <= 32'b0;
+    mul2_b <= 32'b0;
+    mul3_a <= 32'b0;
+    mul3_b <= 32'b0;
+
+... (showing lines 160-199 of 1381; use offset/limit for more)
+
+[ASSISTANT]
+  -> create_file(filename='design.sv', content='// placeholder\nmodule placeholder; endmodule\n')
+
+[TOOL RESULT]
+[Step 11/60]
+Created file: design.sv
+
+[ASSISTANT]
+  -> read_file(filename='starting_point.v', offset=560, limit=185)
+
+[TOOL RESULT]
+[Step 12/60]
+    ,input           img_start_i
+    ,input           img_end_i
+    ,input           inport_valid_i
+    ,input  [ 31:0]  inport_data_i
+    ,input  [  5:0]  inport_idx_i
+    ,input           outport_ready_i
+
+    // Outputs
+    ,output          inport_accept_o
+    ,output          outport_valid_o
+    ,output [ 31:0]  outport_data0_o
+    ,output [ 31:0]  outport_data1_o
+    ,output [ 31:0]  outport_data2_o
+    ,output [ 31:0]  outport_data3_o
+    ,output [  2:0]  outport_idx_o
+);
+
+
+
+reg         block_wr_q;
+reg         block_rd_q;
+reg [5:0]   rd_idx_q;
+reg [3:0]   rd_addr_q;
+
+wire [4:0]  wr_ptr_w = {block_wr_q, inport_idx_i[3:0]};
+
+wire [31:0] outport_data0_w;
+wire [31:0] outport_data1_w;
+wire [31:0] outport_data2_w;
+wire [31:0] outport_data3_w;
+
+wire wr0_w = inport_valid_i && inport_accept_o && (inport_idx_i[5:4] == 2'd0);
+wire wr1_w = inport_valid_i && inport_accept_o && (inport_idx_i[5:4] == 2'd1);
+wire wr2_w = inport_valid_i && inport_accept_o && (inport_idx_i[5:4] == 2'd2);
+wire wr3_w = inport_valid_i && inport_accept_o && (inport_idx_i[5:4] == 2'd3);
+
+jpeg_idct_transpose_ram
+u_ram0
+(
+     .clk0_i(clk)
+    ,.rst0_i(rst)
+    ,.clk1_i(clk)
+    ,.rst1_i(rst)
+
+    ,.addr0_i(wr_ptr_w)
+    ,.data0_i(inport_data_i)
+    ,.wr0_i(wr0_w)
+    ,.data0_o()
+
+    ,.addr1_i({block_rd_q, rd_addr_q})
+    ,.data1_i(32'b0)
+    ,.wr1_i(1'b0)
+    ,.data1_o(outport_data0_w)
+);
+
+jpeg_idct_transpose_ram
+u_ram1
+(
+     .clk0_i(clk)
+    ,.rst0_i(rst)
+    ,.clk1_i(clk)
+    ,.rst1_i(rst)
+
+    ,.addr0_i(wr_ptr_w)
+    ,.data0_i(inport_data_i)
+    ,.wr0_i(wr1_w)
+    ,.data0_o()
+
+    ,.addr1_i({block_rd_q, rd_addr_q})
+    ,.data1_i(32'b0)
+    ,.wr1_i(1'b0)
+    ,.data1_o(outport_data1_w)
+);
+
+jpeg_idct_transpose_ram
+u_ram2
+(
+     .clk0_i(clk)
+    ,.rst0_i(rst)
+    ,.clk1_i(clk)
+    ,.rst1_i(rst)
+
+    ,.addr0_i(wr_ptr_w)
+    ,.data0_i(inport_data_i)
+    ,.wr0_i(wr2_w)
+    ,.data0_o()
+
+    ,.addr1_i({block_rd_q, rd_addr_q})
+    ,.data1_i(32'b0)
+    ,.wr1_i(1'b0)
+    ,.data1_o(outport_data2_w)
+);
+
+jpeg_idct_transpose_ram
+u_ram3
+(
+     .clk0_i(clk)
+    ,.rst0_i(rst)
+    ,.clk1_i(clk)
+    ,.rst1_i(rst)
+
+    ,.addr0_i(wr_ptr_w)
+    ,.data0_i(inport_data_i)
+    ,.wr0_i(wr3_w)
+    ,.data0_o()
+
+    ,.addr1_i({block_rd_q, rd_addr_q})
+    ,.data1_i(32'b0)
+    ,.wr1_i(1'b0)
+    ,.data1_o(outport_data3_w)
+);
+
+//-----------------------------------------------------------------
+// Input Buffer
+//-----------------------------------------------------------------
+reg [1:0] block_ready_q;
+
+always @ (posedge clk )
+if (rst)
+begin
+    block_ready_q     <= 2'b0;
+    block_wr_q        <= 1'b0;
+    block_rd_q        <= 1'b0;
+end
+else if (img_start_i)
+begin
+    block_ready_q     <= 2'b0;
+    block_wr_q        <= 1'b0;
+    block_rd_q        <= 1'b0;
+end
+else
+begin
+    if (inport_valid_i && inport_idx_i == 6'd63 && inport_accept_o)
+    begin
+        block_ready_q[block_wr_q] <= 1'b1;
+        block_wr_q                <= ~block_wr_q;
+    end
+
+    if (outport_valid_o && rd_idx_q[5:0] == 6'd63)
+    begin
+        block_ready_q[block_rd_q] <= 1'b0;
+        block_rd_q <= ~block_rd_q;
+    end
+end
+
+assign inport_accept_o = ~block_ready_q[block_wr_q];
+
+//-----------------------------------------------------------------
+// FSM
+//-----------------------------------------------------------------
+localparam STATE_W           = 2;
+localparam STATE_IDLE        = 2'd0;
+localparam STATE_SETUP       = 2'd1;
+localparam STATE_ACTIVE      = 2'd2;
+
+reg [STATE_W-1:0] state_q;
+reg [STATE_W-1:0] next_state_r;
+
+always @ *
+begin
+    next_state_r = state_q;
+
+    case (state_q)
+    STATE_IDLE:
+    begin
+        if (block_ready_q[block_rd_q] && outport_ready_i)
+            next_state_r = STATE_SETUP;
+    end
+    STATE_SETUP:
+    begin
+        next_state_r = STATE_ACTIVE;
+    end
+    STATE_ACTIVE:
+    begin
+        if (outport_valid_o && rd_idx_q == 6'd63)
+            next_state_r = STATE_IDLE;
+    end
+    default: ;
+    endcase
+
+    if (img_start_i)
+        next_state_r = STATE_IDLE;
+end
+
+always @ (posedge clk )
+
+... (showing lines 560-744 of 1381; use offset/limit for more)
+
+[ASSISTANT]
+The TB confirms baseline behavior. I'll optimize in steps. First, restructure the transpose RAM into 64-bit pair rows (halving read-mux width), preserving the exact `rd_addr_q` timing so behavior stays bit-identical.
+  -> edit_file(filename='starting_point.v', old_string="wire [4:0]  wr_ptr_w = {block_wr_q, inport_idx_i[3:0]};\n\nwire [31:0] outport_data0_w;\nwire [31:0] outport_data1_w;\nwire [31:0] outport_data2_w;\nwire [31:0] outport_data3_w;\n\nwire wr0_w = inport_valid_i && inport_accept_o && (inport_idx_i[5:4] == 2'd0);\nwire wr1_w = inport_valid_i && inport_accept_o && (inport_idx_i[5:4] == 2'd1);\nwire wr2_w = inport_valid_i && inport_accept_o && (inport_idx_i[5:4] == 2'd2);\nwire wr3_w = inport_valid_i && inport_accept_o && (inport_idx_i[5:4] == 2'd3);\n\njpeg_idct_transpose_ram\nu_ram0\n(\n     .clk0_i(clk)\n    ,.rst0_i(rst)\n    ,.clk1_i(clk)\n    ,.rst1_i(rst)\n\n    ,.addr0_i(wr_ptr_w)\n    ,.data0_i(inport_data_i)\n    ,.wr0_i(wr0_w)\n    ,.data0_o()\n\n    ,.addr1_i({block_rd_q, rd_addr_q})\n    ,.data1_i(32'b0)\n    ,.wr1_i(1'b0)\n    ,.data1_o(outport_data0_w)\n);\n\njpeg_idct_transpose_ram\nu_ram1\n(\n     .clk0_i(clk)\n    ,.rst0_i(rst)\n    ,.clk1_i(clk)\n    ,.rst1_i(rst)\n\n    ,.addr0_i(wr_ptr_w)\n    ,.data0_i(inport_data_i)\n    ,.wr0_i(wr1_w)\n    ,.data0_o()\n\n    ,.addr1_i({block_rd_q, rd_addr_q})\n    ,.data1_i(32'b0)\n    ,.wr1_i(1'b0)\n    ,.data1_o(outport_data1_w)\n);\n\njpeg_idct_transpose_ram\nu_ram2\n(\n     .clk0_i(clk)\n    ,.rst0_i(rst)\n    ,.clk1_i(clk)\n    ,.rst1_i(rst)\n\n    ,.addr0_i(wr_ptr_w)\n    ,.data0_i(inport_data_i)\n    ,.wr0_i(wr2_w)\n    ,.data0_o()\n\n    ,.addr1_i({block_rd_q, rd_addr_q})\n    ,.data1_i(32'b0)\n    ,.wr1_i(1'b0)\n    ,.data1_o(outport_data2_w)\n);\n\njpeg_idct_transpose_ram\nu_ram3\n(\n     .clk0_i(clk)\n    ,.rst0_i(rst)\n    ,.clk1_i(clk)\n    ,.rst1_i(rst)\n\n    ,.addr0_i(wr_ptr_w)\n    ,.data0_i(inport_data_i)\n    ,.wr0_i(wr3_w)\n    ,.data0_o()\n\n    ,.addr1_i({block_rd_q, rd_addr_q})\n    ,.data1_i(32'b0)\n    ,.wr1_i(1'b0)\n    ,.data1_o(outport_data3_w)\n);\n", new_string="// 64-bit pair rows: {word with idx[3]=1, word with idx[3]=0}\nreg [63:0] mem0 [0:15];\nreg [63:0] mem1 [0:15];\nreg [63:0] mem2 [0:15];\nreg [63:0] mem3 [0:15];\n\nreg [63:0] rd_pair0_q;\nreg [63:0] rd_pair1_q;\nreg [63:0] rd_pair2_q;\nreg [63:0] rd_pair3_q;\nreg        rd_half_q;\n\nwire [31:0] outport_data0_w;\nwire [31:0] outport_data1_w;\nwire [31:0] outport_data2_w;\nwire [31:0] outport_data3_w;\n\nwire wr0_w = inport_valid_i && inport_accept_o && (inport_idx_i[5:4] == 2'd0);\nwire wr1_w = inport_valid_i && inport_accept_o && (inport_idx_i[5:4] == 2'd1);\nwire wr2_w = inport_valid_i && inport_accept_o && (inport_idx_i[5:4] == 2'd2);\nwire wr3_w = inport_valid_i && inport_accept_o && (inport_idx_i[5:4] == 2'd3);\n\n// Read port (registered, as in the original dual-port RAM)\nalways @ (posedge clk)\nbegin\n    rd_pair0_q <= mem0[{block_rd_q, rd_addr_q[2:0]}];\n    rd_pair1_q <= mem1[{block_rd_q, rd_addr_q[2:0]}];\n    rd_pair2_q <= mem2[{block_rd_q, rd_addr_q[2:0]}];\n    rd_pair3_q <= mem3[{block_rd_q, rd_addr_q[2:0]}];\n    rd_half_q  <= rd_addr_q[3];\nend\n\n// Write port\nalways @ (posedge clk)\nbegin\n    if (wr0_w)\n    begin\n        if (inport_idx_i[3]) mem0[{block_wr_q, inport_idx_i[2:0]}][63:32] <= inport_data_i;\n        else                 mem0[{block_wr_q, inport_idx_i[2:0]}][31:0]  <= inport_data_i;\n    end\n    if (wr1_w)\n    begin\n        if (inport_idx_i[3]) mem1[{block_wr_q, inport_idx_i[2:0]}][63:32] <= inport_data_i;\n        else                 mem1[{block_wr_q, inport_idx_i[2:0]}][31:0]  <= inport_data_i;\n    end\n    if (wr2_w)\n    begin\n        if (inport_idx_i[3]) mem2[{block_wr_q, inport_idx_i[2:0]}][63:32] <= inport_data_i;\n        else                 mem2[{block_wr_q, inport_idx_i[2:0]}][31:0]  <= inport_data_i;\n    end\n    if (wr3_w)\n    begin\n        if (inport_idx_i[3]) mem3[{block_wr_q, inport_idx_i[2:0]}][63:32] <= inport_data_i;\n        else                 mem3[{block_wr_q, inport_idx_i[2:0]}][31:0]  <= inport_data_i;\n    end\nend\n\nassign outport_data0_w = rd_half_q ? rd_pair0_q[63:32] : rd_pair0_q[31:0];\nassign outport_data1_w = rd_half_q ? rd_pair1_q[63:32] : rd_pair1_q[31:0];\nassign outport_data2_w = rd_half_q ? rd_pair2_q[63:32] : rd_pair2_q[31:0];\nassign outport_data3_w = rd_half_q ? rd_pair3_q[63:32] : rd_pair3_q[31:0];\n")
+
+[TOOL RESULT]
+[Step 13/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> run_evaluation(filename='starting_point.v')
+
+[TOOL RESULT]
+[Step 14/60]
+=== Evaluation Result ===
+Correctness: PASS
+  Lint: OK
+  Sim:  OK
+  Checks (fails/tot): 0/20672
+Cost: OK
+  area_delay_product: 9527521.263802985
+  Metrics:
+    area_delay_product: 9527521.263802985
+    delay: 2212.3013
+    area: 4306.611067761423
+    power_probabilistic_fixed_clock: 0.0296
+    target_delay: 500.0
+    worst_slack: -1719.37
+  Worst timing path:
+    Startpoint: u_transpose.rd_addr_q_$_NOT__Y_3_A_DFFHQNx1_ASAP7_75t_R_QN
+                (rising edge-triggered flip-flop clocked by clk)
+    Endpoint: u_transpose.rd_pair0_q_$_NOT__Y_5_A_DFFHQNx1_ASAP7_75t_R_QN
+              (rising edge-triggered flip-flop clocked by clk)
+    Path Group: clk
+    Path Type: max
+    
+      Delay    Time   Description
+    ---------------------------------------------------------
+       0.00    0.00   clock clk (rise edge)
+       0.00    0.00   clock network delay (ideal)
+       0.00    0.00 ^ u_transpose.rd_addr_q_$_NOT__Y_3_A_DFFHQNx1_ASAP7_75t_R_QN/CLK (DFFHQNx1_ASAP7_75t_R)
+    1434.65 1434.65 ^ u_transpose.rd_addr_q_$_NOT__Y_3_A_DFFHQNx1_ASAP7_75t_R_QN/QN (DFFHQNx1_ASAP7_75t_R)
+     331.29 1765.94 v _40803_/Y (INVxp33_ASAP7_75t_R)
+     115.44 1881.38 ^ _40814_/Y (NAND2xp5_ASAP7_75t_R)
+      55.84 1937.23 ^ _40847_/Y (HB1xp67_ASAP7_75t_R)
+      51.84 1989.07 ^ _41104_/Y (HB1xp67_ASAP7_75t_R)
+      21.05 2010.12 v _42445_/Y (OAI221xp5_ASAP7_75t_R)
+      45.73 2055.85 ^ _42446_/Y (INVxp33_ASAP7_75t_R)
+      24.13 2079.98 v _42447_/Y (A2O1A1Ixp33_ASAP7_75t_R)
+      62.33 2142.32 ^ _42448_/Y (OAI211xp5_ASAP7_75t_R)
+      29.79 2172.11 v _42449_/Y (OAI31xp33_ASAP7_75t_R)
+      40.19 2212.30 v _42450_/Y (HB1xp67_ASAP7_75t_R)
+       0.00 2212.30 v u_transpose.rd_pair0_q_$_NOT__Y_5_A_DFFHQNx1_ASAP7_75t_R_QN/D (DFFHQNx1_ASAP7_75t_R)
+            2212.30   data arrival time
+    
+     500.00  500.00   clock clk (rise edge)
+       0.00  500.00   clock network delay (ideal)
+       0.00  500.00   clock reconvergence pessimism
+             500.00 ^ u_transpose.rd_pair0_q_$_NOT__Y_5_A_DFFHQNx1_ASAP7_75t_R_QN/CLK (DFFHQNx1_ASAP7_75t_R)
+      -7.07  492.93   library setup time
+             492.93   data required time
+    ---------------------------------------------------------
+             492.93   data required time
+            -2212.30   data arrival time
+    ---------------------------------------------------------
+            -1719.37   slack (VIOLATED)
+
+Best so far: 9496575.05048669 area_delay_product (eval 1)
+
+[ASSISTANT]
+The first restructure passes. The critical path is dominated by the read-address flop's huge fanout into the RAM muxes (1434 ps clock-to-Q). I'll give each bank its own identical address register copy so each flop drives only one bank's mux, and split the read into registered sub-banks if needed.
+  -> read_file(filename='starting_point.v', offset=575, limit=110)
+
+[TOOL RESULT]
+[Step 15/60]
+);
+
+
+
+reg         block_wr_q;
+reg         block_rd_q;
+reg [5:0]   rd_idx_q;
+reg [3:0]   rd_addr_q;
+
+// 64-bit pair rows: {word with idx[3]=1, word with idx[3]=0}
+reg [63:0] mem0 [0:15];
+reg [63:0] mem1 [0:15];
+reg [63:0] mem2 [0:15];
+reg [63:0] mem3 [0:15];
+
+reg [63:0] rd_pair0_q;
+reg [63:0] rd_pair1_q;
+reg [63:0] rd_pair2_q;
+reg [63:0] rd_pair3_q;
+reg        rd_half_q;
+
+wire [31:0] outport_data0_w;
+wire [31:0] outport_data1_w;
+wire [31:0] outport_data2_w;
+wire [31:0] outport_data3_w;
+
+wire wr0_w = inport_valid_i && inport_accept_o && (inport_idx_i[5:4] == 2'd0);
+wire wr1_w = inport_valid_i && inport_accept_o && (inport_idx_i[5:4] == 2'd1);
+wire wr2_w = inport_valid_i && inport_accept_o && (inport_idx_i[5:4] == 2'd2);
+wire wr3_w = inport_valid_i && inport_accept_o && (inport_idx_i[5:4] == 2'd3);
+
+// Read port (registered, as in the original dual-port RAM)
+always @ (posedge clk)
+begin
+    rd_pair0_q <= mem0[{block_rd_q, rd_addr_q[2:0]}];
+    rd_pair1_q <= mem1[{block_rd_q, rd_addr_q[2:0]}];
+    rd_pair2_q <= mem2[{block_rd_q, rd_addr_q[2:0]}];
+    rd_pair3_q <= mem3[{block_rd_q, rd_addr_q[2:0]}];
+    rd_half_q  <= rd_addr_q[3];
+end
+
+// Write port
+always @ (posedge clk)
+begin
+    if (wr0_w)
+    begin
+        if (inport_idx_i[3]) mem0[{block_wr_q, inport_idx_i[2:0]}][63:32] <= inport_data_i;
+        else                 mem0[{block_wr_q, inport_idx_i[2:0]}][31:0]  <= inport_data_i;
+    end
+    if (wr1_w)
+    begin
+        if (inport_idx_i[3]) mem1[{block_wr_q, inport_idx_i[2:0]}][63:32] <= inport_data_i;
+        else                 mem1[{block_wr_q, inport_idx_i[2:0]}][31:0]  <= inport_data_i;
+    end
+    if (wr2_w)
+    begin
+        if (inport_idx_i[3]) mem2[{block_wr_q, inport_idx_i[2:0]}][63:32] <= inport_data_i;
+        else                 mem2[{block_wr_q, inport_idx_i[2:0]}][31:0]  <= inport_data_i;
+    end
+    if (wr3_w)
+    begin
+        if (inport_idx_i[3]) mem3[{block_wr_q, inport_idx_i[2:0]}][63:32] <= inport_data_i;
+        else                 mem3[{block_wr_q, inport_idx_i[2:0]}][31:0]  <= inport_data_i;
+    end
+end
+
+assign outport_data0_w = rd_half_q ? rd_pair0_q[63:32] : rd_pair0_q[31:0];
+assign outport_data1_w = rd_half_q ? rd_pair1_q[63:32] : rd_pair1_q[31:0];
+assign outport_data2_w = rd_half_q ? rd_pair2_q[63:32] : rd_pair2_q[31:0];
+assign outport_data3_w = rd_half_q ? rd_pair3_q[63:32] : rd_pair3_q[31:0];
+
+//-----------------------------------------------------------------
+// Input Buffer
+//-----------------------------------------------------------------
+reg [1:0] block_ready_q;
+
+always @ (posedge clk )
+if (rst)
+begin
+    block_ready_q     <= 2'b0;
+    block_wr_q        <= 1'b0;
+    block_rd_q        <= 1'b0;
+end
+else if (img_start_i)
+begin
+    block_ready_q     <= 2'b0;
+    block_wr_q        <= 1'b0;
+    block_rd_q        <= 1'b0;
+end
+else
+begin
+    if (inport_valid_i && inport_idx_i == 6'd63 && inport_accept_o)
+    begin
+        block_ready_q[block_wr_q] <= 1'b1;
+        block_wr_q                <= ~block_wr_q;
+    end
+
+    if (outport_valid_o && rd_idx_q[5:0] == 6'd63)
+    begin
+        block_ready_q[block_rd_q] <= 1'b0;
+        block_rd_q <= ~block_rd_q;
+    end
+end
+
+assign inport_accept_o = ~block_ready_q[block_wr_q];
+
+//-----------------------------------------------------------------
+// FSM
+//-----------------------------------------------------------------
+localparam STATE_W           = 2;
+
+... (showing lines 575-684 of 1355; use offset/limit for more)
+
+[ASSISTANT]
+The pair-row restructure passes. The critical path is now fanout-dominated: `rd_addr_q` drives all 4 banks' 8:1 muxes (1434 ps clock-to-Q). I'll replicate the read-address register per bank with `keep` attributes so each copy drives one bank only.
+  -> edit_file(filename='starting_point.v', old_string='reg         block_wr_q;\nreg         block_rd_q;\nreg [5:0]   rd_idx_q;\nreg [3:0]   rd_addr_q;\n\n// 64-bit pair rows: {word with idx[3]=1, word with idx[3]=0}', new_string='reg         block_wr_q;\nreg         block_rd_q;\nreg [5:0]   rd_idx_q;\nreg [3:0]   rd_addr_q;\n(* keep *) reg [3:0] rd_addr_b0_q;\n(* keep *) reg [3:0] rd_addr_b1_q;\n(* keep *) reg [3:0] rd_addr_b2_q;\n(* keep *) reg [3:0] rd_addr_b3_q;\n\n// 64-bit pair rows: {word with idx[3]=1, word with idx[3]=0}')
+
+[TOOL RESULT]
+[Step 16/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> read_file(filename='starting_point.v', offset=745, limit=55)
+
+[TOOL RESULT]
+[Step 17/60]
+    case (rd_idx_q[2:0])
+    3'd0: rd_addr_q <= rd_addr_q - 4'd8;
+    3'd1: rd_addr_q <= rd_addr_q + 4'd8;
+    3'd2: ;
+    3'd3: rd_addr_q <= rd_addr_q - 4'd8;
+    3'd4: rd_addr_q <= rd_addr_q + 4'd8;
+    3'd5: rd_addr_q <= rd_addr_q - 4'd8;
+    3'd6: rd_addr_q <= rd_addr_q + 4'd1;
+    3'd7: rd_addr_q <= rd_addr_q + 4'd8;
+    endcase
+end
+
+assign outport_valid_o = (state_q == STATE_ACTIVE);
+assign outport_idx_o   = rd_idx_q[2:0];
+assign outport_data0_o = outport_data0_w;
+assign outport_data1_o = outport_data1_w;
+assign outport_data2_o = outport_data2_w;
+assign outport_data3_o = outport_data3_w;
+
+
+endmodule
+//-----------------------------------------------------------------
+//                      Baseline JPEG Decoder
+//                             V0.1
+//                       Ultra-Embedded.com
+//                        Copyright 2020
+//
+//                   admin@ultra-embedded.com
+//-----------------------------------------------------------------
+//                      License: Apache 2.0
+// This IP can be freely used in commercial projects, however you may
+// want access to unreleased materials such as verification environments,
+// or test vectors, as well as changes to the IP for integration purposes.
+// If this is the case, contact the above address.
+// I am interested to hear how and where this IP is used, so please get
+// in touch!
+//-----------------------------------------------------------------
+// Copyright 2020 Ultra-Embedded.com
+// 
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+// 
+//     http://www.apache.org/licenses/LICENSE-2.0
+// 
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//-----------------------------------------------------------------
+
+module jpeg_idct_transpose_ram
+(
+    // Inputs
+
+... (showing lines 745-799 of 1359; use offset/limit for more)
+
+[ASSISTANT]
+  -> read_file(filename='starting_point.v', offset=720, limit=34)
+
+[TOOL RESULT]
+[Step 18/60]
+end
+
+always @ (posedge clk )
+if (rst)
+    state_q <= STATE_IDLE;
+else
+    state_q <= next_state_r;
+
+always @ (posedge clk )
+if (rst)
+    rd_idx_q <= 6'b0;
+else if (img_start_i)
+    rd_idx_q <= 6'b0;
+else if (state_q == STATE_ACTIVE)
+    rd_idx_q <= rd_idx_q + 6'd1;
+
+always @ (posedge clk )
+if (rst)
+    rd_addr_q <= 4'b0;
+else if (state_q == STATE_IDLE)
+    rd_addr_q <= 4'b0;
+else if (state_q == STATE_SETUP)
+    rd_addr_q <= 4'd8;
+else if (state_q == STATE_ACTIVE)
+begin
+    case (rd_idx_q[2:0])
+    3'd0: rd_addr_q <= rd_addr_q - 4'd8;
+    3'd1: rd_addr_q <= rd_addr_q + 4'd8;
+    3'd2: ;
+    3'd3: rd_addr_q <= rd_addr_q - 4'd8;
+    3'd4: rd_addr_q <= rd_addr_q + 4'd8;
+    3'd5: rd_addr_q <= rd_addr_q - 4'd8;
+    3'd6: rd_addr_q <= rd_addr_q + 4'd1;
+    3'd7: rd_addr_q <= rd_addr_q + 4'd8;
+
+... (showing lines 720-753 of 1359; use offset/limit for more)
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', old_string="always @ (posedge clk )\nif (rst)\n    rd_addr_q <= 4'b0;\nelse if (state_q == STATE_IDLE)\n    rd_addr_q <= 4'b0;\nelse if (state_q == STATE_SETUP)\n    rd_addr_q <= 4'd8;\nelse if (state_q == STATE_ACTIVE)\nbegin\n    case (rd_idx_q[2:0])\n    3'd0: rd_addr_q <= rd_addr_q - 4'd8;\n    3'd1: rd_addr_q <= rd_addr_q + 4'd8;\n    3'd2: ;\n    3'd3: rd_addr_q <= rd_addr_q - 4'd8;\n    3'd4: rd_addr_q <= rd_addr_q + 4'd8;\n    3'd5: rd_addr_q <= rd_addr_q - 4'd8;\n    3'd6: rd_addr_q <= rd_addr_q + 4'd1;\n    3'd7: rd_addr_q <= rd_addr_q + 4'd8;\n    endcase\nend", new_string="always @ (posedge clk )\nif (rst)\n    rd_addr_q <= 4'b0;\nelse if (state_q == STATE_IDLE)\n    rd_addr_q <= 4'b0;\nelse if (state_q == STATE_SETUP)\n    rd_addr_q <= 4'd8;\nelse if (state_q == STATE_ACTIVE)\nbegin\n    case (rd_idx_q[2:0])\n    3'd0: rd_addr_q <= rd_addr_q - 4'd8;\n    3'd1: rd_addr_q <= rd_addr_q + 4'd8;\n    3'd2: ;\n    3'd3: rd_addr_q <= rd_addr_q - 4'd8;\n    3'd4: rd_addr_q <= rd_addr_q + 4'd8;\n    3'd5: rd_addr_q <= rd_addr_q - 4'd8;\n    3'd6: rd_addr_q <= rd_addr_q + 4'd1;\n    3'd7: rd_addr_q <= rd_addr_q + 4'd8;\n    endcase\nend\n\n// Per-bank copies of rd_addr_q (reduces fanout on the read-mux select)\nalways @ (posedge clk )\nif (rst)\n    rd_addr_b0_q <= 4'b0;\nelse if (state_q == STATE_IDLE)\n    rd_addr_b0_q <= 4'b0;\nelse if (state_q == STATE_SETUP)\n    rd_addr_b0_q <= 4'd8;\nelse if (state_q == STATE_ACTIVE)\nbegin\n    case (rd_idx_q[2:0])\n    3'd0: rd_addr_b0_q <= rd_addr_b0_q - 4'd8;\n    3'd1: rd_addr_b0_q <= rd_addr_b0_q + 4'd8;\n    3'd2: ;\n    3'd3: rd_addr_b0_q <= rd_addr_b0_q - 4'd8;\n    3'd4: rd_addr_b0_q <= rd_addr_b0_q + 4'd8;\n    3'd5: rd_addr_b0_q <= rd_addr_b0_q - 4'd8;\n    3'd6: rd_addr_b0_q <= rd_addr_b0_q + 4'd1;\n    3'd7: rd_addr_b0_q <= rd_addr_b0_q + 4'd8;\n    endcase\nend\nalways @ (posedge clk )\nif (rst)\n    rd_addr_b1_q <= 4'b0;\nelse if (state_q == STATE_IDLE)\n    rd_addr_b1_q <= 4'b0;\nelse if (state_q == STATE_SETUP)\n    rd_addr_b1_q <= 4'd8;\nelse if (state_q == STATE_ACTIVE)\nbegin\n    case (rd_idx_q[2:0])\n    3'd0: rd_addr_b1_q <= rd_addr_b1_q - 4'd8;\n    3'd1: rd_addr_b1_q <= rd_addr_b1_q + 4'd8;\n    3'd2: ;\n    3'd3: rd_addr_b1_q <= rd_addr_b1_q - 4'd8;\n    3'd4: rd_addr_b1_q <= rd_addr_b1_q + 4'd8;\n    3'd5: rd_addr_b1_q <= rd_addr_b1_q - 4'd8;\n    3'd6: rd_addr_b1_q <= rd_addr_b1_q + 4'd1;\n    3'd7: rd_addr_b1_q <= rd_addr_b1_q + 4'd8;\n    endcase\nend\nalways @ (posedge clk )\nif (rst)\n    rd_addr_b2_q <= 4'b0;\nelse if (state_q == STATE_IDLE)\n    rd_addr_b2_q <= 4'b0;\nelse if (state_q == STATE_SETUP)\n    rd_addr_b2_q <= 4'd8;\nelse if (state_q == STATE_ACTIVE)\nbegin\n    case (rd_idx_q[2:0])\n    3'd0: rd_addr_b2_q <= rd_addr_b2_q - 4'd8;\n    3'd1: rd_addr_b2_q <= rd_addr_b2_q + 4'd8;\n    3'd2: ;\n    3'd3: rd_addr_b2_q <= rd_addr_b2_q - 4'd8;\n    3'd4: rd_addr_b2_q <= rd_addr_b2_q + 4'd8;\n    3'd5: rd_addr_b2_q <= rd_addr_b2_q - 4'd8;\n    3'd6: rd_addr_b2_q <= rd_addr_b2_q + 4'd1;\n    3'd7: rd_addr_b2_q <= rd_addr_b2_q + 4'd8;\n    endcase\nend\nalways @ (posedge clk )\nif (rst)\n    rd_addr_b3_q <= 4'b0;\nelse if (state_q == STATE_IDLE)\n    rd_addr_b3_q <= 4'b0;\nelse if (state_q == STATE_SETUP)\n    rd_addr_b3_q <= 4'd8;\nelse if (state_q == STATE_ACTIVE)\nbegin\n    case (rd_idx_q[2:0])\n    3'd0: rd_addr_b3_q <= rd_addr_b3_q - 4'd8;\n    3'd1: rd_addr_b3_q <= rd_addr_b3_q + 4'd8;\n    3'd2: ;\n    3'd3: rd_addr_b3_q <= rd_addr_b3_q - 4'd8;\n    3'd4: rd_addr_b3_q <= rd_addr_b3_q + 4'd8;\n    3'd5: rd_addr_b3_q <= rd_addr_b3_q - 4'd8;\n    3'd6: rd_addr_b3_q <= rd_addr_b3_q + 4'd1;\n    3'd7: rd_addr_b3_q <= rd_addr_b3_q + 4'd8;\n    endcase\nend")
+
+[TOOL RESULT]
+[Step 19/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', old_string='always @ (posedge clk)\nbegin\n    rd_pair0_q <= mem0[{block_rd_q, rd_addr_q[2:0]}];\n    rd_pair1_q <= mem1[{block_rd_q, rd_addr_q[2:0]}];\n    rd_pair2_q <= mem2[{block_rd_q, rd_addr_q[2:0]}];\n    rd_pair3_q <= mem3[{block_rd_q, rd_addr_q[2:0]}];\n    rd_half_q  <= rd_addr_q[3];\nend', new_string='always @ (posedge clk)\nbegin\n    rd_pair0_q <= mem0[{block_rd_q, rd_addr_b0_q[2:0]}];\n    rd_pair1_q <= mem1[{block_rd_q, rd_addr_b1_q[2:0]}];\n    rd_pair2_q <= mem2[{block_rd_q, rd_addr_b2_q[2:0]}];\n    rd_pair3_q <= mem3[{block_rd_q, rd_addr_b3_q[2:0]}];\n    rd_half_q  <= rd_addr_b0_q[3];\nend')
+
+[TOOL RESULT]
+[Step 20/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> run_evaluation(filename='starting_point.v')
+
+[TOOL RESULT]
+[Step 21/60]
+=== Evaluation Result ===
+Correctness: PASS
+  Lint: OK
+  Sim:  OK
+  Checks (fails/tot): 0/20672
+Cost: OK
+  area_delay_product: 6218287.152865986
+  Metrics:
+    area_delay_product: 6218287.152865986
+    delay: 1438.9487
+    area: 4321.409896590467
+    power_probabilistic_fixed_clock: 0.0306
+    target_delay: 500.0
+    worst_slack: -944.13
+  Worst timing path:
+    Startpoint: u_idct_x.o_t5_6_$_NOT__Y_6_A_DFFHQNx1_ASAP7_75t_R_QN
+                (rising edge-triggered flip-flop clocked by clk)
+    Endpoint: u_idct_x.o_s6_$_NOT__Y_25_A_DFFHQNx1_ASAP7_75t_R_QN
+              (rising edge-triggered flip-flop clocked by clk)
+    Path Group: clk
+    Path Type: max
+    
+      Delay    Time   Description
+    ---------------------------------------------------------
+       0.00    0.00   clock clk (rise edge)
+       0.00    0.00   clock network delay (ideal)
+       0.00    0.00 ^ u_idct_x.o_t5_6_$_NOT__Y_6_A_DFFHQNx1_ASAP7_75t_R_QN/CLK (DFFHQNx1_ASAP7_75t_R)
+      84.70   84.70 v u_idct_x.o_t5_6_$_NOT__Y_6_A_DFFHQNx1_ASAP7_75t_R_QN/QN (DFFHQNx1_ASAP7_75t_R)
+      44.74  129.44 v _69488_/Y (XOR2x1_ASAP7_75t_R)
+      27.85  157.29 v _69489_/Y (XOR2xp5_ASAP7_75t_R)
+      35.35  192.64 v _69491_/Y (XNOR2xp5_ASAP7_75t_R)
+      25.78  218.42 ^ _69492_/Y (XNOR2xp5_ASAP7_75t_R)
+      42.51  260.92 v _69494_/Y (XNOR2x2_ASAP7_75t_R)
+      24.50  285.43 v _69495_/Y (XNOR2xp5_ASAP7_75t_R)
+      28.81  314.24 ^ _69496_/Y (XNOR2xp5_ASAP7_75t_R)
+      27.48  341.72 v _69828_/Y (MAJIxp5_ASAP7_75t_R)
+      47.09  388.81 ^ _69836_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      31.29  420.10 v _69841_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      31.02  451.12 ^ _69847_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      27.54  478.66 v _69852_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      30.97  509.64 ^ _69858_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      24.39  534.03 v _69859_/Y (MAJIxp5_ASAP7_75t_R)
+      45.95  579.98 ^ _69866_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      31.28  611.26 v _69870_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      30.38  641.64 ^ _69876_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      26.79  668.43 v _69877_/Y (MAJIxp5_ASAP7_75t_R)
+      46.68  715.11 ^ _69884_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      31.31  746.42 v _69889_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      30.30  776.72 ^ _69895_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      23.46  800.18 v _69899_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      29.40  829.58 v _69917_/Y (OA21x2_ASAP7_75t_R)
+      65.20  894.78 ^ _69936_/Y (NOR5xp2_ASAP7_75t_R)
+      72.20  966.99 v _69991_/Y (NAND5xp2_ASAP7_75t_R)
+      97.49 1064.48 ^ _70033_/Y (NOR5xp2_ASAP7_75t_R)
+      90.19 1154.67 v _70078_/Y (NAND5xp2_ASAP7_75t_R)
+     110.48 1265.15 ^ _70125_/Y (NOR5xp2_ASAP7_75t_R)
+      54.55 1319.70 v _70178_/Y (NAND5xp2_ASAP7_75t_R)
+      40.88 1360.58 v _70182_/Y (OA21x2_ASAP7_75t_R)
+      25.77 1386.34 ^ _70187_/Y (NAND2x2_ASAP7_75t_R)
+      27.80 1414.14 v _70205_/Y (AOI221x1_ASAP7_75t_R)
+      24.81 1438.95 v _70206_/Y (BUFx6f_ASAP7_75t_R)
+       0.00 1438.95 v u_idct_x.o_s6_$_NOT__Y_25_A_DFFHQNx1_ASAP7_75t_R_QN/D (DFFHQNx1_ASAP7_75t_R)
+            1438.95   data arrival time
+    
+     500.00  500.00   clock clk (rise edge)
+       0.00  500.00   clock network delay (ideal)
+       0.00  500.00   clock reconvergence pessimism
+             500.00 ^ u_idct_x.o_s6_$_NOT__Y_25_A_DFFHQNx1_ASAP7_75t_R_QN/CLK (DFFHQNx1_ASAP7_75t_R)
+      -5.18  494.82   library setup time
+             494.82   data required time
+    ---------------------------------------------------------
+             494.82   data required time
+            -1438.95   data arrival time
+    ---------------------------------------------------------
+            -944.13   slack (VIOLATED)
+
+Best so far: 6218287.152865986 area_delay_product (eval 3)
+
+[ASSISTANT]
+Big win (9.49M → 6.22M). Now the critical path is the x-pass's `(x * 181) / 256` — Yosys inferred a full 32-bit divider. Since division by +256 truncating toward zero equals `(p + (p<0 ? 255 : 0)) >>> 8`, I'll replace both passes' dividers with that cheap form.
+  -> edit_file(filename='starting_point.v', old_string="reg signed [31:0] o_s5;\nreg signed [31:0] o_s6;\nreg signed [31:0] o_s7;\nreg signed [31:0] o_t0;\nreg signed [31:0] o_t1;\nreg signed [31:0] o_t2;\nreg signed [31:0] o_t3;\nreg signed [31:0] o_t4;\nreg signed [31:0] o_t5;\nreg signed [31:0] o_t6;\nreg signed [31:0] o_t7;\nreg signed [31:0] o_t6_5;\nreg signed [31:0] o_t5_6;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    o_s5   <= 32'b0;\n    o_s6   <= 32'b0;\n    o_s7   <= 32'b0;\n    o_t0   <= 32'b0;\n    o_t1   <= 32'b0;\n    o_t2   <= 32'b0;\n    o_t3   <= 32'b0;\n    o_t4   <= 32'b0;\n    o_t5   <= 32'b0;\n    o_t6   <= 32'b0;\n    o_t7   <= 32'b0;\n    o_t6_5 <= 32'b0;\n    o_t5_6 <= 32'b0;\nend\nelse\nbegin\n    case (out_stg2_idx_q)\n    3'd0:\n    begin\n        o_t3 <= mul0 + mul1; // s3\n    end\n    3'd1:\n    begin\n        o_s7 <= mul0 + mul1;\n        o_s6 <= mul2 + mul3;\n        o_t0 <= mul4;        // s0\n    end\n    3'd2:\n    begin\n        o_t0 <= o_t0 + o_t3; // t0\n        o_t3 <= o_t0 - o_t3; // t3\n        o_t7 <= o_s6 + o_s7;\n    end\n    3'd3:\n    begin\n        o_t4 <= (mul0 - mul1) + (mul2 - mul3);\n    end\n    3'd4:\n    begin\n        o_t0 <= mul0 - mul1; // s4\n        o_s5 <= mul2 - mul3;    \n    end\n    3'd5:\n    begin\n        o_t3 <= mul0 - mul1; // s2\n        o_t4 <= mul4; // s1\n        o_t5 <= o_t0 - o_s5;\n        o_t6 <= o_s7 - o_s6;\n    end\n    3'd6:\n    begin\n        o_t1 <= o_t4 + o_t3;\n        o_t2 <= o_t4 - o_t3;\n        o_t6_5 <= o_t6 - o_t5;\n        o_t5_6 <= o_t5 + o_t6;\n    end\n    default:\n    begin\n        o_s5 <= (o_t6_5 * 181) / 256; // 1/sqrt(2)\n        o_s6 <= (o_t5_6 * 181) / 256; // 1/sqrt(2)\n    end\n    endcase\nend", new_string="reg signed [31:0] o_s5;\nreg signed [31:0] o_s6;\nreg signed [31:0] o_s7;\nreg signed [31:0] o_t0;\nreg signed [31:0] o_t1;\nreg signed [31:0] o_t2;\nreg signed [31:0] o_t3;\nreg signed [31:0] o_t4;\nreg signed [31:0] o_t5;\nreg signed [31:0] o_t6;\nreg signed [31:0] o_t7;\nreg signed [31:0] o_t6_5;\nreg signed [31:0] o_t5_6;\nreg signed [31:0] o_div_a;\nreg signed [31:0] o_div_b;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    o_s5    <= 32'b0;\n    o_s6    <= 32'b0;\n    o_s7    <= 32'b0;\n    o_t0    <= 32'b0;\n    o_t1    <= 32'b0;\n    o_t2    <= 32'b0;\n    o_t3    <= 32'b0;\n    o_t4    <= 32'b0;\n    o_t5    <= 32'b0;\n    o_t6    <= 32'b0;\n    o_t7    <= 32'b0;\n    o_t6_5  <= 32'b0;\n    o_t5_6  <= 32'b0;\n    o_div_a <= 32'b0;\n    o_div_b <= 32'b0;\nend\nelse\nbegin\n    case (out_stg2_idx_q)\n    3'd0:\n    begin\n        o_t3 <= mul0 + mul1; // s3\n    end\n    3'd1:\n    begin\n        o_s7 <= mul0 + mul1;\n        o_s6 <= mul2 + mul3;\n        o_t0 <= mul4;        // s0\n    end\n    3'd2:\n    begin\n        o_t0 <= o_t0 + o_t3; // t0\n        o_t3 <= o_t0 - o_t3; // t3\n        o_t7 <= o_s6 + o_s7;\n    end\n    3'd3:\n    begin\n        o_t4 <= (mul0 - mul1) + (mul2 - mul3);\n    end\n    3'd4:\n    begin\n        o_t0 <= mul0 - mul1; // s4\n        o_s5 <= mul2 - mul3;    \n    end\n    3'd5:\n    begin\n        o_t3 <= mul0 - mul1; // s2\n        o_t4 <= mul4; // s1\n        o_t5 <= o_t0 - o_s5;\n        o_t6 <= o_s7 - o_s6;\n    end\n    3'd6:\n    begin\n        o_t1 <= o_t4 + o_t3;\n        o_t2 <= o_t4 - o_t3;\n        o_t6_5 <= o_t6 - o_t5;\n        o_t5_6 <= o_t5 + o_t6;\n    end\n    default:\n    begin\n        // 1/sqrt(2) scale: (x*181)/256 with 32-bit wrap, trunc toward zero\n        o_div_a = o_t6_5 * 32'sd181;\n        o_div_b = o_t5_6 * 32'sd181;\n        o_s5 <= (o_div_a + ((o_div_a < 0) ? 32'sd255 : 32'sd0)) >>> 8;\n        o_s6 <= (o_div_b + ((o_div_b < 0) ? 32'sd255 : 32'sd0)) >>> 8;\n    end\n    endcase\nend")
+
+[TOOL RESULT]
+[Step 22/60]
+Error: old_string found 2 times — must match exactly once. Add more surrounding context to make it unique.
+
+[ASSISTANT]
+  -> read_file(filename='starting_point.v', offset=400, limit=60)
+
+[TOOL RESULT]
+[Step 23/60]
+    3'd1:
+    begin
+        o_s7 <= mul0 + mul1;
+        o_s6 <= mul2 + mul3;
+        o_t0 <= mul4;        // s0
+    end
+    3'd2:
+    begin
+        o_t0 <= o_t0 + o_t3; // t0
+        o_t3 <= o_t0 - o_t3; // t3
+        o_t7 <= o_s6 + o_s7;
+    end
+    3'd3:
+    begin
+        o_t4 <= (mul0 - mul1) + (mul2 - mul3);
+    end
+    3'd4:
+    begin
+        o_t0 <= mul0 - mul1; // s4
+        o_s5 <= mul2 - mul3;    
+    end
+    3'd5:
+    begin
+        o_t3 <= mul0 - mul1; // s2
+        o_t4 <= mul4; // s1
+        o_t5 <= o_t0 - o_s5;
+        o_t6 <= o_s7 - o_s6;
+    end
+    3'd6:
+    begin
+        o_t1 <= o_t4 + o_t3;
+        o_t2 <= o_t4 - o_t3;
+        o_t6_5 <= o_t6 - o_t5;
+        o_t5_6 <= o_t5 + o_t6;
+    end
+    default:
+    begin
+        o_s5 <= (o_t6_5 * 181) / 256; // 1/sqrt(2)
+        o_s6 <= (o_t5_6 * 181) / 256; // 1/sqrt(2)
+    end
+    endcase
+end
+
+reg        out_stg3_valid_q;
+reg [2:0]  out_stg3_idx_q;
+
+always @ (posedge clk )
+if (rst)
+begin
+    out_stg3_valid_q <= 1'b0;
+    out_stg3_idx_q   <= 3'b0;
+end
+else
+begin
+    out_stg3_valid_q <= out_stg2_valid_q;
+    out_stg3_idx_q   <= out_stg2_idx_q;
+end
+
+reg signed [31:0] block_out[0:7];
+reg signed [31:0] block_out_tmp;
+
+... (showing lines 400-459 of 1441; use offset/limit for more)
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', old_string="    default:\n    begin\n        o_s5 <= (o_t6_5 * 181) / 256; // 1/sqrt(2)\n        o_s6 <= (o_t5_6 * 181) / 256; // 1/sqrt(2)\n    end\n    endcase\nend\n\nreg        out_stg3_valid_q;\nreg [2:0]  out_stg3_idx_q;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    out_stg3_valid_q <= 1'b0;\n    out_stg3_idx_q   <= 3'b0;\nend\nelse\nbegin\n    out_stg3_valid_q <= out_stg2_valid_q;\n    out_stg3_idx_q   <= out_stg2_idx_q;\nend\n\nreg signed [31:0] block_out[0:7];\nreg signed [31:0] block_out_tmp;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    block_out[0] <= 32'b0;\n    block_out[1] <= 32'b0;\n    block_out[2] <= 32'b0;\n    block_out[3] <= 32'b0;\n    block_out[4] <= 32'b0;\n    block_out[5] <= 32'b0;\n    block_out[6] <= 32'b0;\n    block_out[7] <= 32'b0;\n    block_out_tmp <= 32'b0;\nend\nelse if (out_stg3_valid_q)\nbegin\n    if (out_stg3_idx_q == 3'd3)\n    begin\n        block_out[0] <= ((o_t0 + o_t7) >>> OUT_SHIFT);\n        block_out_tmp <= ((o_t0 - o_t7) >>> OUT_SHIFT); // block_out[7]\n        block_out[3] <= ((o_t3 + o_t4) >>> OUT_SHIFT);\n        block_out[4] <= ((o_t3 - o_t4) >>> OUT_SHIFT);\n    end\n\n    if (out_stg3_idx_q == 3'd6)\n        block_out[7] <= block_out_tmp;\n\n    if (out_stg3_idx_q == 3'd7)\n    begin\n        block_out[2] <= ((o_t2 + o_s5) >>> OUT_SHIFT);\n        block_out[5] <= ((o_t2 - o_s5) >>> OUT_SHIFT);\n        block_out[1] <= ((o_t1 + o_s6) >>> OUT_SHIFT);\n        block_out[6] <= ((o_t1 - o_s6) >>> OUT_SHIFT);\n    end\nend", new_string="    default:\n    begin\n        o_s5 <= div256_181(o_t6_5); // 1/sqrt(2)\n        o_s6 <= div256_181(o_t5_6); // 1/sqrt(2)\n    end\n    endcase\nend\n\n// (x * 181) / 256 with 32-bit wrap then truncation toward zero\nfunction signed [31:0] div256_181;\n    input signed [31:0] x;\n    reg signed [31:0] p;\n    begin\n        p = x * 32'sd181;\n        div256_181 = (p + ((p < 0) ? 32'sd255 : 32'sd0)) >>> 8;\n    end\nendfunction\n\nreg        out_stg3_valid_q;\nreg [2:0]  out_stg3_idx_q;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    out_stg3_valid_q <= 1'b0;\n    out_stg3_idx_q   <= 3'b0;\nend\nelse\nbegin\n    out_stg3_valid_q <= out_stg2_valid_q;\n    out_stg3_idx_q   <= out_stg2_idx_q;\nend\n\nreg signed [31:0] block_out[0:7];\nreg signed [31:0] block_out_tmp;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    block_out[0] <= 32'b0;\n    block_out[1] <= 32'b0;\n    block_out[2] <= 32'b0;\n    block_out[3] <= 32'b0;\n    block_out[4] <= 32'b0;\n    block_out[5] <= 32'b0;\n    block_out[6] <= 32'b0;\n    block_out[7] <= 32'b0;\n    block_out_tmp <= 32'b0;\nend\nelse if (out_stg3_valid_q)\nbegin\n    if (out_stg3_idx_q == 3'd3)\n    begin\n        block_out[0] <= ((o_t0 + o_t7) >>> OUT_SHIFT);\n        block_out_tmp <= ((o_t0 - o_t7) >>> OUT_SHIFT); // block_out[7]\n        block_out[3] <= ((o_t3 + o_t4) >>> OUT_SHIFT);\n        block_out[4] <= ((o_t3 - o_t4) >>> OUT_SHIFT);\n    end\n\n    if (out_stg3_idx_q == 3'd6)\n        block_out[7] <= block_out_tmp;\n\n    if (out_stg3_idx_q == 3'd7)\n    begin\n        block_out[2] <= ((o_t2 + o_s5) >>> OUT_SHIFT);\n        block_out[5] <= ((o_t2 - o_s5) >>> OUT_SHIFT);\n        block_out[1] <= ((o_t1 + o_s6) >>> OUT_SHIFT);\n        block_out[6] <= ((o_t1 - o_s6) >>> OUT_SHIFT);\n    end\nend")
+
+[TOOL RESULT]
+[Step 24/60]
+Error: old_string found 2 times — must match exactly once. Add more surrounding context to make it unique.
+
+[ASSISTANT]
+The function insertion point is ambiguous (x and y share that code). I'll replace the x-pass divider using end-of-module context, then handle y separately.
+  -> edit_file(filename='starting_point.v', old_string="    default:\n    begin\n        o_s5 <= (o_t6_5 * 181) / 256; // 1/sqrt(2)\n        o_s6 <= (o_t5_6 * 181) / 256; // 1/sqrt(2)\n    end\n    endcase\nend\n\nreg        out_stg3_valid_q;\nreg [2:0]  out_stg3_idx_q;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    out_stg3_valid_q <= 1'b0;\n    out_stg3_idx_q   <= 3'b0;\nend\nelse\nbegin\n    out_stg3_valid_q <= out_stg2_valid_q;\n    out_stg3_idx_q   <= out_stg2_idx_q;\nend\n\nreg signed [31:0] block_out[0:7];\nreg signed [31:0] block_out_tmp;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    block_out[0] <= 32'b0;\n    block_out[1] <= 32'b0;\n    block_out[2] <= 32'b0;\n    block_out[3] <= 32'b0;\n    block_out[4] <= 32'b0;\n    block_out[5] <= 32'b0;\n    block_out[6] <= 32'b0;\n    block_out[7] <= 32'b0;\n    block_out_tmp <= 32'b0;\nend\nelse if (out_stg3_valid_q)\nbegin\n    if (out_stg3_idx_q == 3'd3)\n    begin\n        block_out[0] <= ((o_t0 + o_t7) >>> OUT_SHIFT);\n        block_out_tmp <= ((o_t0 - o_t7) >>> OUT_SHIFT); // block_out[7]\n        block_out[3] <= ((o_t3 + o_t4) >>> OUT_SHIFT);\n        block_out[4] <= ((o_t3 - o_t4) >>> OUT_SHIFT);\n    end\n\n    if (out_stg3_idx_q == 3'd6)\n        block_out[7] <= block_out_tmp;\n\n    if (out_stg3_idx_q == 3'd7)\n    begin\n        block_out[2] <= ((o_t2 + o_s5) >>> OUT_SHIFT);\n        block_out[5] <= ((o_t2 - o_s5) >>> OUT_SHIFT);\n        block_out[1] <= ((o_t1 + o_s6) >>> OUT_SHIFT);\n        block_out[6] <= ((o_t1 - o_s6) >>> OUT_SHIFT);\n    end\nend\n\nreg [7:0] valid_q;\n\nalways @ (posedge clk )\nif (rst)\n    valid_q  <= 8'b0;\nelse if (img_start_i)\n    valid_q  <= 8'b0;\nelse\n    valid_q <= {valid_q[6:0], out_stg3_valid_q};\n\nreg [5:0] ptr_q;\n\nalways @ (posedge clk )\nif (rst)\n    ptr_q <= 6'd0;\nelse if (img_start_i)\n    ptr_q <= 6'd0;\nelse if (outport_valid_o)\n    ptr_q <= ptr_q + 6'd1;\n\nassign outport_valid_o = valid_q[6];\nassign outport_data_o  = block_out[ptr_q[2:0]];\n\nassign outport_idx_o   = ptr_q;\n\n\n\nendmodule\n//-----------------------------------------------------------------\n//                      Baseline JPEG Decoder\n//                             V0.1\n//                       Ultra-Embedded.com\n//                        Copyright 2020\n//", new_string="    default:\n    begin\n        o_s5 <= div256_181(o_t6_5); // 1/sqrt(2)\n        o_s6 <= div256_181(o_t5_6); // 1/sqrt(2)\n    end\n    endcase\nend\n\n// (x * 181) / 256 with 32-bit wrap then truncation toward zero\nfunction signed [31:0] div256_181;\n    input signed [31:0] x;\n    reg signed [31:0] p;\n    begin\n        p = x * 32'sd181;\n        div256_181 = (p + ((p < 0) ? 32'sd255 : 32'sd0)) >>> 8;\n    end\nendfunction\n\nreg        out_stg3_valid_q;\nreg [2:0]  out_stg3_idx_q;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    out_stg3_valid_q <= 1'b0;\n    out_stg3_idx_q   <= 3'b0;\nend\nelse\nbegin\n    out_stg3_valid_q <= out_stg2_valid_q;\n    out_stg3_idx_q   <= out_stg2_idx_q;\nend\n\nreg signed [31:0] block_out[0:7];\nreg signed [31:0] block_out_tmp;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    block_out[0] <= 32'b0;\n    block_out[1] <= 32'b0;\n    block_out[2] <= 32'b0;\n    block_out[3] <= 32'b0;\n    block_out[4] <= 32'b0;\n    block_out[5] <= 32'b0;\n    block_out[6] <= 32'b0;\n    block_out[7] <= 32'b0;\n    block_out_tmp <= 32'b0;\nend\nelse if (out_stg3_valid_q)\nbegin\n    if (out_stg3_idx_q == 3'd3)\n    begin\n        block_out[0] <= ((o_t0 + o_t7) >>> OUT_SHIFT);\n        block_out_tmp <= ((o_t0 - o_t7) >>> OUT_SHIFT); // block_out[7]\n        block_out[3] <= ((o_t3 + o_t4) >>> OUT_SHIFT);\n        block_out[4] <= ((o_t3 - o_t4) >>> OUT_SHIFT);\n    end\n\n    if (out_stg3_idx_q == 3'd6)\n        block_out[7] <= block_out_tmp;\n\n    if (out_stg3_idx_q == 3'd7)\n    begin\n        block_out[2] <= ((o_t2 + o_s5) >>> OUT_SHIFT);\n        block_out[5] <= ((o_t2 - o_s5) >>> OUT_SHIFT);\n        block_out[1] <= ((o_t1 + o_s6) >>> OUT_SHIFT);\n        block_out[6] <= ((o_t1 - o_s6) >>> OUT_SHIFT);\n    end\nend\n\nreg [7:0] valid_q;\n\nalways @ (posedge clk )\nif (rst)\n    valid_q  <= 8'b0;\nelse if (img_start_i)\n    valid_q  <= 8'b0;\nelse\n    valid_q <= {valid_q[6:0], out_stg3_valid_q};\n\nreg [5:0] ptr_q;\n\nalways @ (posedge clk )\nif (rst)\n    ptr_q <= 6'd0;\nelse if (img_start_i)\n    ptr_q <= 6'd0;\nelse if (outport_valid_o)\n    ptr_q <= ptr_q + 6'd1;\n\nassign outport_valid_o = valid_q[6];\nassign outport_data_o  = block_out[ptr_q[2:0]];\n\nassign outport_idx_o   = ptr_q;\n\n\n\nendmodule\n//-----------------------------------------------------------------\n//                      Baseline JPEG Decoder\n//                             V0.1\n//                       Ultra-Embedded.com\n//                        Copyright 2020\n//")
+
+[TOOL RESULT]
+[Step 25/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', old_string='    default:\n    begin\n        o_s5 <= (o_t6_5 * 181) / 256; // 1/sqrt(2)\n        o_s6 <= (o_t5_6 * 181) / 256; // 1/sqrt(2)\n    end\n    endcase\nend', new_string="    default:\n    begin\n        o_s5 <= div256_181(o_t6_5); // 1/sqrt(2)\n        o_s6 <= div256_181(o_t5_6); // 1/sqrt(2)\n    end\n    endcase\nend\n\n// (x * 181) / 256 with 32-bit wrap then truncation toward zero\nfunction signed [31:0] div256_181;\n    input signed [31:0] x;\n    reg signed [31:0] p;\n    begin\n        p = x * 32'sd181;\n        div256_181 = (p + ((p < 0) ? 32'sd255 : 32'sd0)) >>> 8;\n    end\nendfunction")
+
+[TOOL RESULT]
+[Step 26/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+Now I'll simplify the y-pass output permutation: `ptr_conv(ptr)` is exactly `{ptr[2:0], ptr[5:3]}` per the spec, so the 64-entry LUT case becomes wires.
+  -> read_file(filename='starting_point.v', offset=1190, limit=260)
+
+[TOOL RESULT]
+[Step 27/60]
+end
+else
+begin
+    out_stg1_valid_q <= out_stg0_valid_q;
+    out_stg1_idx_q   <= out_stg0_idx_q;
+end
+
+reg        out_stg2_valid_q;
+reg [2:0]  out_stg2_idx_q;
+
+always @ (posedge clk )
+if (rst)
+begin
+    out_stg2_valid_q <= 1'b0;
+    out_stg2_idx_q   <= 3'b0;
+end
+else
+begin
+    out_stg2_valid_q <= out_stg1_valid_q;
+    out_stg2_idx_q   <= out_stg1_idx_q;
+end
+
+reg signed [31:0] o_s5;
+reg signed [31:0] o_s6;
+reg signed [31:0] o_s7;
+reg signed [31:0] o_t0;
+reg signed [31:0] o_t1;
+reg signed [31:0] o_t2;
+reg signed [31:0] o_t3;
+reg signed [31:0] o_t4;
+reg signed [31:0] o_t5;
+reg signed [31:0] o_t6;
+reg signed [31:0] o_t7;
+reg signed [31:0] o_t6_5;
+reg signed [31:0] o_t5_6;
+
+always @ (posedge clk )
+if (rst)
+begin
+    o_s5   <= 32'b0;
+    o_s6   <= 32'b0;
+    o_s7   <= 32'b0;
+    o_t0   <= 32'b0;
+    o_t1   <= 32'b0;
+    o_t2   <= 32'b0;
+    o_t3   <= 32'b0;
+    o_t4   <= 32'b0;
+    o_t5   <= 32'b0;
+    o_t6   <= 32'b0;
+    o_t7   <= 32'b0;
+    o_t6_5 <= 32'b0;
+    o_t5_6 <= 32'b0;
+end
+else
+begin
+    case (out_stg2_idx_q)
+    3'd0:
+    begin
+        o_t3 <= mul0 + mul1; // s3
+    end
+    3'd1:
+    begin
+        o_s7 <= mul0 + mul1;
+        o_s6 <= mul2 + mul3;
+        o_t0 <= mul4;        // s0
+    end
+    3'd2:
+    begin
+        o_t0 <= o_t0 + o_t3; // t0
+        o_t3 <= o_t0 - o_t3; // t3
+        o_t7 <= o_s6 + o_s7;
+    end
+    3'd3:
+    begin
+        o_t4 <= (mul0 - mul1) + (mul2 - mul3);
+    end
+    3'd4:
+    begin
+        o_t0 <= mul0 - mul1; // s4
+        o_s5 <= mul2 - mul3;    
+    end
+    3'd5:
+    begin
+        o_t3 <= mul0 - mul1; // s2
+        o_t4 <= mul4; // s1
+        o_t5 <= o_t0 - o_s5;
+        o_t6 <= o_s7 - o_s6;
+    end
+    3'd6:
+    begin
+        o_t1 <= o_t4 + o_t3;
+        o_t2 <= o_t4 - o_t3;
+        o_t6_5 <= o_t6 - o_t5;
+        o_t5_6 <= o_t5 + o_t6;
+    end
+    default:
+    begin
+        o_s5 <= div256_181(o_t6_5); // 1/sqrt(2)
+        o_s6 <= div256_181(o_t5_6); // 1/sqrt(2)
+    end
+    endcase
+end
+
+// (x * 181) / 256 with 32-bit wrap then truncation toward zero
+function signed [31:0] div256_181;
+    input signed [31:0] x;
+    reg signed [31:0] p;
+    begin
+        p = x * 32'sd181;
+        div256_181 = (p + ((p < 0) ? 32'sd255 : 32'sd0)) >>> 8;
+    end
+endfunction
+
+reg        out_stg3_valid_q;
+reg [2:0]  out_stg3_idx_q;
+
+always @ (posedge clk )
+if (rst)
+begin
+    out_stg3_valid_q <= 1'b0;
+    out_stg3_idx_q   <= 3'b0;
+end
+else
+begin
+    out_stg3_valid_q <= out_stg2_valid_q;
+    out_stg3_idx_q   <= out_stg2_idx_q;
+end
+
+reg signed [31:0] block_out[0:7];
+reg signed [31:0] block_out_tmp;
+
+always @ (posedge clk )
+if (rst)
+begin
+    block_out[0] <= 32'b0;
+    block_out[1] <= 32'b0;
+    block_out[2] <= 32'b0;
+    block_out[3] <= 32'b0;
+    block_out[4] <= 32'b0;
+    block_out[5] <= 32'b0;
+    block_out[6] <= 32'b0;
+    block_out[7] <= 32'b0;
+    block_out_tmp <= 32'b0;
+end
+else if (out_stg3_valid_q)
+begin
+    if (out_stg3_idx_q == 3'd3)
+    begin
+        block_out[0] <= ((o_t0 + o_t7) >>> OUT_SHIFT);
+        block_out_tmp <= ((o_t0 - o_t7) >>> OUT_SHIFT); // block_out[7]
+        block_out[3] <= ((o_t3 + o_t4) >>> OUT_SHIFT);
+        block_out[4] <= ((o_t3 - o_t4) >>> OUT_SHIFT);
+    end
+
+    if (out_stg3_idx_q == 3'd6)
+        block_out[7] <= block_out_tmp;
+
+    if (out_stg3_idx_q == 3'd7)
+    begin
+        block_out[2] <= ((o_t2 + o_s5) >>> OUT_SHIFT);
+        block_out[5] <= ((o_t2 - o_s5) >>> OUT_SHIFT);
+        block_out[1] <= ((o_t1 + o_s6) >>> OUT_SHIFT);
+        block_out[6] <= ((o_t1 - o_s6) >>> OUT_SHIFT);
+    end
+end
+
+reg [7:0] valid_q;
+
+always @ (posedge clk )
+if (rst)
+    valid_q  <= 8'b0;
+else if (img_start_i)
+    valid_q  <= 8'b0;
+else
+    valid_q <= {valid_q[6:0], out_stg3_valid_q};
+
+reg [5:0] ptr_q;
+
+always @ (posedge clk )
+if (rst)
+    ptr_q <= 6'd0;
+else if (img_start_i)
+    ptr_q <= 6'd0;
+else if (outport_valid_o)
+    ptr_q <= ptr_q + 6'd1;
+
+assign outport_valid_o = valid_q[6];
+assign outport_data_o  = block_out[ptr_q[2:0]];
+
+
+
+function [5:0] ptr_conv;
+    input [5:0] idx;
+    reg [5:0] out_idx;
+begin
+    case (idx)
+    6'd0:  out_idx = 6'd0;
+    6'd1:  out_idx = 6'd8;
+    6'd2:  out_idx = 6'd16;
+    6'd3:  out_idx = 6'd24;
+    6'd4:  out_idx = 6'd32;
+    6'd5:  out_idx = 6'd40;
+    6'd6:  out_idx = 6'd48;
+    6'd7:  out_idx = 6'd56;
+    6'd8:  out_idx = 6'd1;
+    6'd9:  out_idx = 6'd9;
+    6'd10:  out_idx = 6'd17;
+    6'd11:  out_idx = 6'd25;
+    6'd12:  out_idx = 6'd33;
+    6'd13:  out_idx = 6'd41;
+    6'd14:  out_idx = 6'd49;
+    6'd15:  out_idx = 6'd57;
+    6'd16:  out_idx = 6'd2;
+    6'd17:  out_idx = 6'd10;
+    6'd18:  out_idx = 6'd18;
+    6'd19:  out_idx = 6'd26;
+    6'd20:  out_idx = 6'd34;
+    6'd21:  out_idx = 6'd42;
+    6'd22:  out_idx = 6'd50;
+    6'd23:  out_idx = 6'd58;
+    6'd24:  out_idx = 6'd3;
+    6'd25:  out_idx = 6'd11;
+    6'd26:  out_idx = 6'd19;
+    6'd27:  out_idx = 6'd27;
+    6'd28:  out_idx = 6'd35;
+    6'd29:  out_idx = 6'd43;
+    6'd30:  out_idx = 6'd51;
+    6'd31:  out_idx = 6'd59;
+    6'd32:  out_idx = 6'd4;
+    6'd33:  out_idx = 6'd12;
+    6'd34:  out_idx = 6'd20;
+    6'd35:  out_idx = 6'd28;
+    6'd36:  out_idx = 6'd36;
+    6'd37:  out_idx = 6'd44;
+    6'd38:  out_idx = 6'd52;
+    6'd39:  out_idx = 6'd60;
+    6'd40:  out_idx = 6'd5;
+    6'd41:  out_idx = 6'd13;
+    6'd42:  out_idx = 6'd21;
+    6'd43:  out_idx = 6'd29;
+    6'd44:  out_idx = 6'd37;
+    6'd45:  out_idx = 6'd45;
+    6'd46:  out_idx = 6'd53;
+    6'd47:  out_idx = 6'd61;
+    6'd48:  out_idx = 6'd6;
+    6'd49:  out_idx = 6'd14;
+    6'd50:  out_idx = 6'd22;
+    6'd51:  out_idx = 6'd30;
+    6'd52:  out_idx = 6'd38;
+    6'd53:  out_idx = 6'd46;
+    6'd54:  out_idx = 6'd54;
+    6'd55:  out_idx = 6'd62;
+    6'd56:  out_idx = 6'd7;
+    6'd57:  out_idx = 6'd15;
+    6'd58:  out_idx = 6'd23;
+    6'd59:  out_idx = 6'd31;
+    6'd60:  out_idx = 6'd39;
+    6'd61:  out_idx = 6'd47;
+    6'd62:  out_idx = 6'd55;
+    default:  out_idx = 6'd63;
+
+... (showing lines 1190-1449 of 1461; use offset/limit for more)
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', old_string="function [5:0] ptr_conv;\n    input [5:0] idx;\n    reg [5:0] out_idx;\nbegin\n    case (idx)\n    6'd0:  out_idx = 6'd0;\n    6'd1:  out_idx = 6'd8;\n    6'd2:  out_idx = 6'd16;\n    6'd3:  out_idx = 6'd24;\n    6'd4:  out_idx = 6'd32;\n    6'd5:  out_idx = 6'd40;\n    6'd6:  out_idx = 6'd48;\n    6'd7:  out_idx = 6'd56;\n    6'd8:  out_idx = 6'd1;\n    6'd9:  out_idx = 6'd9;\n    6'd10:  out_idx = 6'd17;\n    6'd11:  out_idx = 6'd25;\n    6'd12:  out_idx = 6'd33;\n    6'd13:  out_idx = 6'd41;\n    6'd14:  out_idx = 6'd49;\n    6'd15:  out_idx = 6'd57;\n    6'd16:  out_idx = 6'd2;\n    6'd17:  out_idx = 6'd10;\n    6'd18:  out_idx = 6'd18;\n    6'd19:  out_idx = 6'd26;\n    6'd20:  out_idx = 6'd34;\n    6'd21:  out_idx = 6'd42;\n    6'd22:  out_idx = 6'd50;\n    6'd23:  out_idx = 6'd58;\n    6'd24:  out_idx = 6'd3;\n    6'd25:  out_idx = 6'd11;\n    6'd26:  out_idx = 6'd19;\n    6'd27:  out_idx = 6'd27;\n    6'd28:  out_idx = 6'd35;\n    6'd29:  out_idx = 6'd43;\n    6'd30:  out_idx = 6'd51;\n    6'd31:  out_idx = 6'd59;\n    6'd32:  out_idx = 6'd4;\n    6'd33:  out_idx = 6'd12;\n    6'd34:  out_idx = 6'd20;\n    6'd35:  out_idx = 6'd28;\n    6'd36:  out_idx = 6'd36;\n    6'd37:  out_idx = 6'd44;\n    6'd38:  out_idx = 6'd52;\n    6'd39:  out_idx = 6'd60;\n    6'd40:  out_idx = 6'd5;\n    6'd41:  out_idx = 6'd13;\n    6'd42:  out_idx = 6'd21;\n    6'd43:  out_idx = 6'd29;\n    6'd44:  out_idx = 6'd37;\n    6'd45:  out_idx = 6'd45;\n    6'd46:  out_idx = 6'd53;\n    6'd47:  out_idx = 6'd61;\n    6'd48:  out_idx = 6'd6;\n    6'd49:  out_idx = 6'd14;\n    6'd50:  out_idx = 6'd22;\n    6'd51:  out_idx = 6'd30;\n    6'd52:  out_idx = 6'd38;\n    6'd53:  out_idx = 6'd46;\n    6'd54:  out_idx = 6'd54;\n    6'd55:  out_idx = 6'd62;\n    6'd56:  out_idx = 6'd7;\n    6'd57:  out_idx = 6'd15;\n    6'd58:  out_idx = 6'd23;\n    6'd59:  out_idx = 6'd31;\n    6'd60:  out_idx = 6'd39;\n    6'd61:  out_idx = 6'd47;\n    6'd62:  out_idx = 6'd55;\n    default:  out_idx = 6'd63;\n    endcase\n\n    ptr_conv = out_idx;\nend\nendfunction\n\n\nassign outport_idx_o   = ptr_conv(ptr_q);", new_string='// ptr_conv is the transpose permutation: {idx[2:0], idx[5:3]}\nassign outport_idx_o   = {ptr_q[2:0], ptr_q[5:3]};')
+
+[TOOL RESULT]
+[Step 28/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+The divider replacement is safe (bias only added when negative, no overflow). Now I'll evaluate all three changes together.
+  -> run_evaluation(filename='starting_point.v')
+
+[TOOL RESULT]
+[Step 29/60]
+=== Evaluation Result ===
+Correctness: PASS
+  Lint: OK
+  Sim:  OK
+  Checks (fails/tot): 0/20672
+Cost: OK
+  area_delay_product: 6223652.698758997
+  Metrics:
+    area_delay_product: 6223652.698758997
+    delay: 1439.2192
+    area: 4324.325786342342
+    power_probabilistic_fixed_clock: 0.0312
+    target_delay: 500.0
+    worst_slack: -959.56
+  Worst timing path:
+    Startpoint: u_idct_y.mul2_b_$_NOT__Y_2_A_DFFHQNx1_ASAP7_75t_R_QN
+                (rising edge-triggered flip-flop clocked by clk)
+    Endpoint: u_idct_y.mul2_q_$_NOT__Y_29_A_DFFHQNx1_ASAP7_75t_R_QN
+              (rising edge-triggered flip-flop clocked by clk)
+    Path Group: clk
+    Path Type: max
+    
+      Delay    Time   Description
+    ---------------------------------------------------------
+       0.00    0.00   clock clk (rise edge)
+       0.00    0.00   clock network delay (ideal)
+       0.00    0.00 ^ u_idct_y.mul2_b_$_NOT__Y_2_A_DFFHQNx1_ASAP7_75t_R_QN/CLK (DFFHQNx1_ASAP7_75t_R)
+     226.71  226.71 ^ u_idct_y.mul2_b_$_NOT__Y_2_A_DFFHQNx1_ASAP7_75t_R_QN/QN (DFFHQNx1_ASAP7_75t_R)
+     185.11  411.82 v _50549_/Y (NOR2xp33_ASAP7_75t_R)
+      65.89  477.71 ^ _50550_/Y (XNOR2xp5_ASAP7_75t_R)
+      32.67  510.38 ^ _50551_/Y (XNOR2xp5_ASAP7_75t_R)
+      38.53  548.91 ^ _50552_/Y (XOR2xp5_ASAP7_75t_R)
+      22.65  571.56 v _50563_/Y (MAJIxp5_ASAP7_75t_R)
+      44.29  615.85 ^ _50587_/Y (NOR3xp33_ASAP7_75t_R)
+      30.68  646.53 v _50590_/Y (OAI21xp33_ASAP7_75t_R)
+      33.42  679.95 v _50593_/Y (AND3x1_ASAP7_75t_R)
+      65.91  745.86 ^ _50594_/Y (NOR4xp25_ASAP7_75t_R)
+      51.08  796.94 v _50596_/Y (NOR2xp33_ASAP7_75t_R)
+      30.54  827.47 ^ _50641_/Y (NAND3xp33_ASAP7_75t_R)
+      38.61  866.09 v _50674_/Y (NOR2xp33_ASAP7_75t_R)
+      43.10  909.19 v _50727_/Y (MAJx2_ASAP7_75t_R)
+      39.52  948.71 ^ _50832_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      36.05  984.76 v _50914_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      36.05 1020.82 ^ _50969_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      20.48 1041.30 v _51108_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      37.87 1079.17 v _51110_/Y (AO221x1_ASAP7_75t_R)
+      21.57 1100.74 ^ _51208_/Y (A2O1A1Ixp33_ASAP7_75t_R)
+      24.66 1125.40 ^ _51252_/Y (AO21x1_ASAP7_75t_R)
+      20.84 1146.23 ^ _51296_/Y (AND2x2_ASAP7_75t_R)
+      16.09 1162.32 v _51297_/Y (NOR2xp33_ASAP7_75t_R)
+      32.85 1195.17 ^ _51300_/Y (AOI21xp33_ASAP7_75t_R)
+      30.74 1225.92 ^ _51338_/Y (OA22x2_ASAP7_75t_R)
+      21.68 1247.60 v _51417_/Y (OAI21xp33_ASAP7_75t_R)
+      28.38 1275.98 v _51418_/Y (AND2x2_ASAP7_75t_R)
+      19.34 1295.32 ^ _51454_/Y (OAI21xp33_ASAP7_75t_R)
+      19.35 1314.67 v _51482_/Y (AOI21xp33_ASAP7_75t_R)
+      22.36 1337.03 ^ _51486_/Y (NOR2xp33_ASAP7_75t_R)
+      28.01 1365.03 v _51509_/Y (NOR2xp33_ASAP7_75t_R)
+      27.76 1392.79 ^ _51528_/Y (OAI21xp33_ASAP7_75t_R)
+      27.31 1420.11 ^ _51530_/Y (AND3x1_ASAP7_75t_R)
+      19.11 1439.22 ^ _51531_/Y (HB1xp67_ASAP7_75t_R)
+       0.00 1439.22 ^ u_idct_y.mul2_q_$_NOT__Y_29_A_DFFHQNx1_ASAP7_75t_R_QN/D (DFFHQNx1_ASAP7_75t_R)
+            1439.22   data arrival time
+    
+     500.00  500.00   clock clk (rise edge)
+       0.00  500.00   clock network delay (ideal)
+       0.00  500.00   clock reconvergence pessimism
+             500.00 ^ u_idct_y.mul2_q_$_NOT__Y_29_A_DFFHQNx1_ASAP7_75t_R_QN/CLK (DFFHQNx1_ASAP7_75t_R)
+     -20.34  479.66   library setup time
+             479.66   data required time
+    ---------------------------------------------------------
+             479.66   data required time
+            -1439.22   data arrival time
+    ---------------------------------------------------------
+            -959.56   slack (VIOLATED)
+
+Best so far: 6218287.152865986 area_delay_product (eval 3)
+
+[ASSISTANT]
+All changes pass at ~6.22M. The critical path is the y-pass 32×32 multiplier. Since `mul*_b` only ever holds 16-bit constants, I can narrow those operands to 16 bits (exact low-32-bit behavior), halving multiplier area/delay. First let me verify the diff tool format with a small test.
+  -> apply_diff(filename='starting_point.v', diff='diff --git a/starting_point.v b/starting_point.v\n--- a/starting_point.v\n+++ b/starting_point.v\n@@ -158,7 +158,7 @@\n \n localparam [15:0] C1_16 = 4017; // cos( pi/16) x4096\n localparam [15:0] C2_16 = 3784; // cos(2pi/16) x4096\n-localparam [15:0] C3_16 = 3406; // cos(3pi/16) x4096\n+localparam [15:0] C3_16 = 3406; // cos(3pi/16) x4096\n localparam [15:0] C4_16 = 2896; // cos(4pi/16) x4096\n localparam [15:0] C5_16 = 2276; // cos(5pi/16) x4096\n localparam [15:0] C6_16 = 1567; // cos(6pi/16) x4096')
+
+[TOOL RESULT]
+[Step 30/60]
+Applied diff to: starting_point.v
+
+[ASSISTANT]
+The diff tool works. Now I'll narrow all `mul*_b` registers from 32 to 16 bits in both IDCT passes (exact because only 16-bit constants are loaded, and low-32-bit product is unchanged).
+  -> apply_diff(filename='starting_point.v', diff="diff --git a/starting_point.v b/starting_point.v\n--- a/starting_point.v\n+++ b/starting_point.v\n@@ -184,15 +184,15 @@\n // IDCT\n //-----------------------------------------------------------------\n reg signed [31:0] i0;\n-reg signed [31:0] mul0_a;\n-reg signed [31:0] mul0_b;\n-reg signed [31:0] mul1_a;\n-reg signed [31:0] mul1_b;\n-reg signed [31:0] mul2_a;\n-reg signed [31:0] mul2_b;\n-reg signed [31:0] mul3_a;\n-reg signed [31:0] mul3_b;\n-reg signed [31:0] mul4_a;\n-reg signed [31:0] mul4_b;\n+reg signed [31:0] mul0_a;\n+reg signed [15:0] mul0_b;\n+reg signed [31:0] mul1_a;\n+reg signed [15:0] mul1_b;\n+reg signed [31:0] mul2_a;\n+reg signed [15:0] mul2_b;\n+reg signed [31:0] mul3_a;\n+reg signed [15:0] mul3_b;\n+reg signed [31:0] mul4_a;\n+reg signed [15:0] mul4_b;\n \n always @ (posedge clk )\n if (rst)\n begin\n     i0     <= 32'b0;\n     mul0_a <= 32'b0;\n-    mul0_b <= 32'b0;\n+    mul0_b <= 16'b0;\n     mul1_a <= 32'b0;\n-    mul1_b <= 32'b0;\n+    mul1_b <= 16'b0;\n     mul2_a <= 32'b0;\n-    mul2_b <= 32'b0;\n+    mul2_b <= 16'b0;\n     mul3_a <= 32'b0;\n-    mul3_b <= 32'b0;\n+    mul3_b <= 16'b0;\n     mul4_a <= 32'b0;\n-    mul4_b <= 32'b0;\n+    mul4_b <= 16'b0;\n end")
+
+[TOOL RESULT]
+[Step 31/60]
+Applied diff to: starting_point.v
+
+[ASSISTANT]
+The x-pass is narrowed. The y-pass has the identical block; I'll apply the same patch (only one occurrence remains).
+  -> apply_diff(filename='starting_point.v', diff="diff --git a/starting_point.v b/starting_point.v\n--- a/starting_point.v\n+++ b/starting_point.v\n@@ -1040,15 +1040,15 @@\n // IDCT\n //-----------------------------------------------------------------\n reg signed [31:0] i0;\n-reg signed [31:0] mul0_a;\n-reg signed [31:0] mul0_b;\n-reg signed [31:0] mul1_a;\n-reg signed [31:0] mul1_b;\n-reg signed [31:0] mul2_a;\n-reg signed [31:0] mul2_b;\n-reg signed [31:0] mul3_a;\n-reg signed [31:0] mul3_b;\n-reg signed [31:0] mul4_a;\n-reg signed [31:0] mul4_b;\n+reg signed [31:0] mul0_a;\n+reg signed [15:0] mul0_b;\n+reg signed [31:0] mul1_a;\n+reg signed [15:0] mul1_b;\n+reg signed [31:0] mul2_a;\n+reg signed [15:0] mul2_b;\n+reg signed [31:0] mul3_a;\n+reg signed [15:0] mul3_b;\n+reg signed [31:0] mul4_a;\n+reg signed [15:0] mul4_b;\n \n always @ (posedge clk )\n if (rst)\n begin\n     i0     <= 32'b0;\n     mul0_a <= 32'b0;\n-    mul0_b <= 32'b0;\n+    mul0_b <= 16'b0;\n     mul1_a <= 32'b0;\n-    mul1_b <= 32'b0;\n+    mul1_b <= 16'b0;\n     mul2_a <= 32'b0;\n-    mul2_b <= 32'b0;\n+    mul2_b <= 16'b0;\n     mul3_a <= 32'b0;\n-    mul3_b <= 32'b0;\n+    mul3_b <= 16'b0;\n     mul4_a <= 32'b0;\n-    mul4_b <= 32'b0;\n+    mul4_b <= 16'b0;\n end")
+
+[TOOL RESULT]
+[Step 32/60]
+Applied diff to: starting_point.v
+
+[ASSISTANT]
+  -> run_evaluation(filename='starting_point.v')
+
+[TOOL RESULT]
+[Step 33/60]
+=== Evaluation Result ===
+Correctness: PASS
+  Lint: OK
+  Sim:  OK
+  Checks (fails/tot): 0/20672
+Cost: OK
+  area_delay_product: 5815645.423477588
+  Metrics:
+    area_delay_product: 5815645.423477588
+    delay: 1355.4333
+    area: 4290.617194868673
+    power_probabilistic_fixed_clock: 0.0296
+    target_delay: 500.0
+    worst_slack: -860.74
+  Worst timing path:
+    Startpoint: u_idct_y.o_t6_5_$_NOT__Y_1_A_DFFHQNx1_ASAP7_75t_R_QN
+                (rising edge-triggered flip-flop clocked by clk)
+    Endpoint: u_idct_y.o_s5_$_NOT__Y_27_A_DFFHQNx1_ASAP7_75t_R_QN
+              (rising edge-triggered flip-flop clocked by clk)
+    Path Group: clk
+    Path Type: max
+    
+      Delay    Time   Description
+    ---------------------------------------------------------
+       0.00    0.00   clock clk (rise edge)
+       0.00    0.00   clock network delay (ideal)
+       0.00    0.00 ^ u_idct_y.o_t6_5_$_NOT__Y_1_A_DFFHQNx1_ASAP7_75t_R_QN/CLK (DFFHQNx1_ASAP7_75t_R)
+      84.17   84.17 v u_idct_y.o_t6_5_$_NOT__Y_1_A_DFFHQNx1_ASAP7_75t_R_QN/QN (DFFHQNx1_ASAP7_75t_R)
+      43.34  127.51 v _57506_/Y (XOR2x1_ASAP7_75t_R)
+      30.43  157.94 v _57507_/Y (XNOR2x1_ASAP7_75t_R)
+      30.23  188.18 v _57508_/Y (XNOR2x1_ASAP7_75t_R)
+      30.61  218.78 v _57509_/Y (XOR2x1_ASAP7_75t_R)
+      25.71  244.50 ^ _57510_/Y (XNOR2xp5_ASAP7_75t_R)
+      33.96  278.45 v _57522_/Y (NOR2xp33_ASAP7_75t_R)
+      36.69  315.14 ^ _57534_/Y (A2O1A1Ixp33_ASAP7_75t_R)
+      31.78  346.92 v _57893_/Y (MAJIxp5_ASAP7_75t_R)
+      45.01  391.93 ^ _57900_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      28.09  420.02 v _57903_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      29.46  449.48 ^ _57909_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      18.90  468.38 v _57911_/Y (OAI21x1_ASAP7_75t_R)
+      22.18  490.56 ^ _57915_/Y (A2O1A1Ixp33_ASAP7_75t_R)
+      31.10  521.66 v _57924_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      21.72  543.38 ^ _57927_/Y (OAI21x1_ASAP7_75t_R)
+      28.49  571.87 v _57936_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      31.31  603.19 ^ _57942_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      27.30  630.49 v _57943_/Y (MAJIxp5_ASAP7_75t_R)
+      47.32  677.81 ^ _57950_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      31.36  709.17 v _57954_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      33.80  742.97 ^ _57960_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      26.15  769.11 v _57964_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      29.28  798.39 v _57981_/Y (OA21x2_ASAP7_75t_R)
+      71.69  870.08 ^ _58002_/Y (NOR5xp2_ASAP7_75t_R)
+      74.08  944.17 v _58036_/Y (NAND5xp2_ASAP7_75t_R)
+      71.73 1015.90 ^ _58072_/Y (NOR5xp2_ASAP7_75t_R)
+      68.09 1083.99 v _58112_/Y (NAND5xp2_ASAP7_75t_R)
+     113.98 1197.96 ^ _58140_/Y (NOR5xp2_ASAP7_75t_R)
+      67.76 1265.72 ^ _58176_/Y (AND5x1_ASAP7_75t_R)
+      17.84 1283.56 v _58179_/Y (AOI21x1_ASAP7_75t_R)
+      24.52 1308.08 ^ _58184_/Y (NAND2x1p5_ASAP7_75t_R)
+      22.89 1330.97 v _58198_/Y (AOI221xp5_ASAP7_75t_R)
+      24.46 1355.43 v _58199_/Y (BUFx3_ASAP7_75t_R)
+       0.00 1355.43 v u_idct_y.o_s5_$_NOT__Y_27_A_DFFHQNx1_ASAP7_75t_R_QN/D (DFFHQNx1_ASAP7_75t_R)
+            1355.43   data arrival time
+    
+     500.00  500.00   clock clk (rise edge)
+       0.00  500.00   clock network delay (ideal)
+       0.00  500.00   clock reconvergence pessimism
+             500.00 ^ u_idct_y.o_s5_$_NOT__Y_27_A_DFFHQNx1_ASAP7_75t_R_QN/CLK (DFFHQNx1_ASAP7_75t_R)
+      -5.31  494.69   library setup time
+             494.69   data required time
+    ---------------------------------------------------------
+             494.69   data required time
+            -1355.43   data arrival time
+    ---------------------------------------------------------
+            -860.74   slack (VIOLATED)
+
+Best so far: 5815645.423477588 area_delay_product (eval 5)
+
+[ASSISTANT]
+5.82M. The critical path is now `div256_181`: multiply-by-181 + 32-bit conditional add. I'll rewrite division as `(p>>>8) + (negative && low_byte_nonzero)`, moving the correction to a small incrementer after the shift.
+  -> apply_diff(filename='starting_point.v', diff="diff --git a/starting_point.v b/starting_point.v\n--- a/starting_point.v\n+++ b/starting_point.v\n@@ -434,13 +434,15 @@\n // (x * 181) / 256 with 32-bit wrap then truncation toward zero\n function signed [31:0] div256_181;\n     input signed [31:0] x;\n     reg signed [31:0] p;\n+    reg signed [31:0] q;\n     begin\n         p = x * 32'sd181;\n-        div256_181 = (p + ((p < 0) ? 32'sd255 : 32'sd0)) >>> 8;\n+        q = {{8{p[31]}}, p[31:8]};\n+        div256_181 = q + ((p[31] && (p[7:0] != 8'd0)) ? 32'sd1 : 32'sd0);\n     end\n endfunction")
+
+[TOOL RESULT]
+[Step 34/60]
+Error applying diff: patch: **** unexpected end of file in patch
+
+
+[ASSISTANT]
+  -> apply_diff(filename='starting_point.v', diff="diff --git a/starting_point.v b/starting_point.v\n--- a/starting_point.v\n+++ b/starting_point.v\n@@ -434,13 +434,15 @@\n // (x * 181) / 256 with 32-bit wrap then truncation toward zero\n function signed [31:0] div256_181;\n     input signed [31:0] x;\n     reg signed [31:0] p;\n+    reg signed [31:0] q;\n     begin\n         p = x * 32'sd181;\n-        div256_181 = (p + ((p < 0) ? 32'sd255 : 32'sd0)) >>> 8;\n+        q = {{8{p[31]}}, p[31:8]};\n+        div256_181 = q + ((p[31] && (p[7:0] != 8'd0)) ? 32'sd1 : 32'sd0);\n     end\n endfunction\n \n reg        out_stg3_valid_q;")
+
+[TOOL RESULT]
+[Step 35/60]
+Error applying diff: patching file /scratch/farnold/eda_package/rtlscout_pkg_bench_work/rtlscout-bench/runs/jpeg-adp/ergo-1.0/jpeg_idct_2d_verilog/amazon_ergo-1.0/20261201_215427/workspace/starting_point.v
+patch unexpectedly ends in middle of line
+Hunk #1 FAILED at 434.
+1 out of 1 hunk FAILED -- saving rejects to file /scratch/farnold/eda_package/rtlscout_pkg_bench_work/rtlscout-bench/runs/jpeg-adp/ergo-1.0/jpeg_idct_2d_verilog/amazon_ergo-1.0/20261201_215427/workspace/starting_point.v.rej
+
+
+[ASSISTANT]
+I'll use `edit_file` for the function (two identical copies, so I'll include surrounding unique text).
+  -> edit_file(filename='starting_point.v', old_string="        p = x * 32'sd181;\n        div256_181 = (p + ((p < 0) ? 32'sd255 : 32'sd0)) >>> 8;\n    end\nendfunction\n\nreg        out_stg3_valid_q;\nreg [2:0]  out_stg3_idx_q;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    out_stg3_valid_q <= 1'b0;\n    out_stg3_idx_q   <= 3'b0;\nend\nelse\nbegin\n    out_stg3_valid_q <= out_stg2_valid_q;\n    out_stg3_idx_q   <= out_stg2_idx_q;\nend\n\nreg signed [31:0] block_out[0:7];\nreg signed [31:0] block_out_tmp;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    block_out[0] <= 32'b0;\n    block_out[1] <= 32'b0;\n    block_out[2] <= 32'b0;\n    block_out[3] <= 32'b0;\n    block_out[4] <= 32'b0;\n    block_out[5] <= 32'b0;\n    block_out[6] <= 32'b0;\n    block_out[7] <= 32'b0;\n    block_out_tmp <= 32'b0;\nend\nelse if (out_stg3_valid_q)\nbegin\n    if (out_stg3_idx_q == 3'd3)\n    begin\n        block_out[0] <= ((o_t0 + o_t7) >>> OUT_SHIFT);\n        block_out_tmp <= ((o_t0 - o_t7) >>> OUT_SHIFT); // block_out[7]\n        block_out[3] <= ((o_t3 + o_t4) >>> OUT_SHIFT);\n        block_out[4] <= ((o_t3 - o_t4) >>> OUT_SHIFT);\n    end\n\n    if (out_stg3_idx_q == 3'd6)\n        block_out[7] <= block_out_tmp;\n\n    if (out_stg3_idx_q == 3'd7)\n    begin\n        block_out[2] <= ((o_t2 + o_s5) >>> OUT_SHIFT);\n        block_out[5] <= ((o_t2 - o_s5) >>> OUT_SHIFT);\n        block_out[1] <= ((o_t1 + o_s6) >>> OUT_SHIFT);\n        block_out[6] <= ((o_t1 - o_s6) >>> OUT_SHIFT);\n    end\nend\n\nreg [7:0] valid_q;\n\nalways @ (posedge clk )\nif (rst)\n    valid_q  <= 8'b0;\nelse if (img_start_i)\n    valid_q  <= 8'b0;\nelse\n    valid_q <= {valid_q[6:0], out_stg3_valid_q};\n\nreg [5:0] ptr_q;\n\nalways @ (posedge clk )\nif (rst)\n    ptr_q <= 6'd0;\nelse if (img_start_i)\n    ptr_q <= 6'd0;\nelse if (outport_valid_o)\n    ptr_q <= ptr_q + 6'd1;\n\nassign outport_valid_o = valid_q[6];\nassign outport_data_o  = block_out[ptr_q[2:0]];\n\nassign outport_idx_o   = ptr_q;", new_string="        p = x * 32'sd181;\n        q = p >>> 8;\n        div256_181 = q + ((p[31] && (p[7:0] != 8'd0)) ? 32'sd1 : 32'sd0);\n    end\nendfunction\n\nreg        out_stg3_valid_q;\nreg [2:0]  out_stg3_idx_q;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    out_stg3_valid_q <= 1'b0;\n    out_stg3_idx_q   <= 3'b0;\nend\nelse\nbegin\n    out_stg3_valid_q <= out_stg2_valid_q;\n    out_stg3_idx_q   <= out_stg2_idx_q;\nend\n\nreg signed [31:0] block_out[0:7];\nreg signed [31:0] block_out_tmp;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    block_out[0] <= 32'b0;\n    block_out[1] <= 32'b0;\n    block_out[2] <= 32'b0;\n    block_out[3] <= 32'b0;\n    block_out[4] <= 32'b0;\n    block_out[5] <= 32'b0;\n    block_out[6] <= 32'b0;\n    block_out[7] <= 32'b0;\n    block_out_tmp <= 32'b0;\nend\nelse if (out_stg3_valid_q)\nbegin\n    if (out_stg3_idx_q == 3'd3)\n    begin\n        block_out[0] <= ((o_t0 + o_t7) >>> OUT_SHIFT);\n        block_out_tmp <= ((o_t0 - o_t7) >>> OUT_SHIFT); // block_out[7]\n        block_out[3] <= ((o_t3 + o_t4) >>> OUT_SHIFT);\n        block_out[4] <= ((o_t3 - o_t4) >>> OUT_SHIFT);\n    end\n\n    if (out_stg3_idx_q == 3'd6)\n        block_out[7] <= block_out_tmp;\n\n    if (out_stg3_idx_q == 3'd7)\n    begin\n        block_out[2] <= ((o_t2 + o_s5) >>> OUT_SHIFT);\n        block_out[5] <= ((o_t2 - o_s5) >>> OUT_SHIFT);\n        block_out[1] <= ((o_t1 + o_s6) >>> OUT_SHIFT);\n        block_out[6] <= ((o_t1 - o_s6) >>> OUT_SHIFT);\n    end\nend\n\nreg [7:0] valid_q;\n\nalways @ (posedge clk )\nif (rst)\n    valid_q  <= 8'b0;\nelse if (img_start_i)\n    valid_q  <= 8'b0;\nelse\n    valid_q <= {valid_q[6:0], out_stg3_valid_q};\n\nreg [5:0] ptr_q;\n\nalways @ (posedge clk )\nif (rst)\n    ptr_q <= 6'd0;\nelse if (img_start_i)\n    ptr_q <= 6'd0;\nelse if (outport_valid_o)\n    ptr_q <= ptr_q + 6'd1;\n\nassign outport_valid_o = valid_q[6];\nassign outport_data_o  = block_out[ptr_q[2:0]];\n\nassign outport_idx_o   = ptr_q;")
+
+[TOOL RESULT]
+[Step 36/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+I need to add the `q` declaration to the x-pass function.
+  -> read_file(filename='starting_point.v', offset=430, limit=22)
+
+[TOOL RESULT]
+[Step 37/60]
+        o_t1 <= o_t4 + o_t3;
+        o_t2 <= o_t4 - o_t3;
+        o_t6_5 <= o_t6 - o_t5;
+        o_t5_6 <= o_t5 + o_t6;
+    end
+    default:
+    begin
+        o_s5 <= div256_181(o_t6_5); // 1/sqrt(2)
+        o_s6 <= div256_181(o_t5_6); // 1/sqrt(2)
+    end
+    endcase
+end
+
+// (x * 181) / 256 with 32-bit wrap then truncation toward zero
+function signed [31:0] div256_181;
+    input signed [31:0] x;
+    reg signed [31:0] p;
+    begin
+        p = x * 32'sd181;
+        q = p >>> 8;
+        div256_181 = q + ((p[31] && (p[7:0] != 8'd0)) ? 32'sd1 : 32'sd0);
+    end
+
+... (showing lines 430-451 of 1387; use offset/limit for more)
+
+[ASSISTANT]
+The x-pass function lost its declaration context. I'll fix x's `q` declaration and apply the same rewrite to y.
+  -> edit_file(filename='starting_point.v', old_string="    input signed [31:0] x;\n    reg signed [31:0] p;\n    begin\n        p = x * 32'sd181;\n        q = p >>> 8;\n        div256_181 = q + ((p[31] && (p[7:0] != 8'd0)) ? 32'sd1 : 32'sd0);\n    end\nendfunction\n\nreg        out_stg3_valid_q;", new_string="    input signed [31:0] x;\n    reg signed [31:0] p;\n    reg signed [31:0] q;\n    begin\n        p = x * 32'sd181;\n        q = p >>> 8;\n        div256_181 = q + ((p[31] && (p[7:0] != 8'd0)) ? 32'sd1 : 32'sd0);\n    end\nendfunction\n\nreg        out_stg3_valid_q;")
+
+[TOOL RESULT]
+[Step 38/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', old_string="    input signed [31:0] x;\n    reg signed [31:0] p;\n    begin\n        p = x * 32'sd181;\n        div256_181 = (p + ((p < 0) ? 32'sd255 : 32'sd0)) >>> 8;\n    end\nendfunction", new_string="    input signed [31:0] x;\n    reg signed [31:0] p;\n    reg signed [31:0] q;\n    begin\n        p = x * 32'sd181;\n        q = p >>> 8;\n        div256_181 = q + ((p[31] && (p[7:0] != 8'd0)) ? 32'sd1 : 32'sd0);\n    end\nendfunction")
+
+[TOOL RESULT]
+[Step 39/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> run_evaluation(filename='starting_point.v')
+
+[TOOL RESULT]
+[Step 40/60]
+=== Evaluation Result ===
+Correctness: PASS
+  Lint: OK
+  Sim:  OK
+  Checks (fails/tot): 0/20672
+Cost: OK
+  area_delay_product: 6359374.703417409
+  Metrics:
+    area_delay_product: 6359374.703417409
+    delay: 1484.5295
+    area: 4283.764454271477
+    power_probabilistic_fixed_clock: 0.0281
+    target_delay: 500.0
+    worst_slack: -989.84
+  Worst timing path:
+    Startpoint: u_idct_y.o_t6_5_$_NOT__Y_3_A_DFFHQNx1_ASAP7_75t_R_QN
+                (rising edge-triggered flip-flop clocked by clk)
+    Endpoint: u_idct_y.o_s5_$_NOT__Y_29_A_DFFHQNx1_ASAP7_75t_R_QN
+              (rising edge-triggered flip-flop clocked by clk)
+    Path Group: clk
+    Path Type: max
+    
+      Delay    Time   Description
+    ---------------------------------------------------------
+       0.00    0.00   clock clk (rise edge)
+       0.00    0.00   clock network delay (ideal)
+       0.00    0.00 ^ u_idct_y.o_t6_5_$_NOT__Y_3_A_DFFHQNx1_ASAP7_75t_R_QN/CLK (DFFHQNx1_ASAP7_75t_R)
+      94.98   94.98 v u_idct_y.o_t6_5_$_NOT__Y_3_A_DFFHQNx1_ASAP7_75t_R_QN/QN (DFFHQNx1_ASAP7_75t_R)
+      44.85  139.82 v _57660_/Y (XOR2x1_ASAP7_75t_R)
+      32.26  172.08 v _57661_/Y (XNOR2xp5_ASAP7_75t_R)
+      35.81  207.89 v _57662_/Y (XNOR2xp5_ASAP7_75t_R)
+      32.53  240.42 v _57663_/Y (XNOR2x1_ASAP7_75t_R)
+      28.37  268.79 ^ _57994_/Y (OAI21xp5_ASAP7_75t_R)
+      33.04  301.83 ^ _58003_/Y (XOR2xp5_ASAP7_75t_R)
+      25.54  327.37 ^ _58004_/Y (XNOR2xp5_ASAP7_75t_R)
+      35.52  362.89 ^ _58005_/Y (XOR2xp5_ASAP7_75t_R)
+      35.79  398.69 v _58007_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      36.12  434.81 ^ _58008_/Y (MAJIxp5_ASAP7_75t_R)
+      36.68  471.49 v _58015_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      40.45  511.94 ^ _58019_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      30.57  542.51 v _58025_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      29.70  572.21 ^ _58026_/Y (MAJIxp5_ASAP7_75t_R)
+      35.36  607.56 v _58033_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      40.45  648.01 ^ _58038_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      30.56  678.57 v _58044_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      33.18  711.75 ^ _58049_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      29.38  741.13 v _58055_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      37.50  778.63 ^ _58059_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      30.14  808.77 v _58065_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      33.53  842.30 ^ _58066_/Y (MAJIxp5_ASAP7_75t_R)
+      27.49  869.79 v _58087_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      30.16  899.95 ^ _58103_/Y (XNOR2xp5_ASAP7_75t_R)
+      49.22  949.17 ^ _58132_/Y (AND5x1_ASAP7_75t_R)
+      54.52 1003.68 v _58171_/Y (NAND5xp2_ASAP7_75t_R)
+     117.06 1120.75 ^ _58202_/Y (NOR5xp2_ASAP7_75t_R)
+     106.07 1226.82 v _58238_/Y (NAND5xp2_ASAP7_75t_R)
+      98.09 1324.91 ^ _58272_/Y (NOR5xp2_ASAP7_75t_R)
+      53.38 1378.29 v _58295_/Y (NAND4xp25_ASAP7_75t_R)
+      29.00 1407.29 ^ _58304_/Y (OAI211xp5_ASAP7_75t_R)
+      33.42 1440.71 ^ _58305_/Y (BUFx2_ASAP7_75t_R)
+      19.18 1459.89 v _58325_/Y (AOI221xp5_ASAP7_75t_R)
+      24.64 1484.53 v _58326_/Y (BUFx3_ASAP7_75t_R)
+       0.00 1484.53 v u_idct_y.o_s5_$_NOT__Y_29_A_DFFHQNx1_ASAP7_75t_R_QN/D (DFFHQNx1_ASAP7_75t_R)
+            1484.53   data arrival time
+    
+     500.00  500.00   clock clk (rise edge)
+       0.00  500.00   clock network delay (ideal)
+       0.00  500.00   clock reconvergence pessimism
+             500.00 ^ u_idct_y.o_s5_$_NOT__Y_29_A_DFFHQNx1_ASAP7_75t_R_QN/CLK (DFFHQNx1_ASAP7_75t_R)
+      -5.31  494.69   library setup time
+             494.69   data required time
+    ---------------------------------------------------------
+             494.69   data required time
+            -1484.53   data arrival time
+    ---------------------------------------------------------
+            -989.84   slack (VIOLATED)
+
+Best so far: 5815645.423477588 area_delay_product (eval 5)
+
+[ASSISTANT]
+That variant is worse (1.48ns). Reverting to the bias form which gave 1.355ns, then attack the y-pass multiply path differently.
+  -> edit_file(filename='starting_point.v', old_string="    input signed [31:0] x;\n    reg signed [31:0] p;\n    reg signed [31:0] q;\n    begin\n        p = x * 32'sd181;\n        q = p >>> 8;\n        div256_181 = q + ((p[31] && (p[7:0] != 8'd0)) ? 32'sd1 : 32'sd0);\n    end\nendfunction", new_string="    input signed [31:0] x;\n    reg signed [31:0] p;\n    reg signed [31:0] q;\n    begin\n        p = x * 32'sd181;\n        q = p + ((p < 0) ? 32'sd255 : 32'sd0);\n        div256_181 = q >>> 8;\n    end\nendfunction")
+
+[TOOL RESULT]
+[Step 41/60]
+Error: old_string found 2 times — must match exactly once. Add more surrounding context to make it unique.
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', old_string="// (x * 181) / 256 with 32-bit wrap then truncation toward zero\nfunction signed [31:0] div256_181;\n    input signed [31:0] x;\n    reg signed [31:0] p;\n    reg signed [31:0] q;\n    begin\n        p = x * 32'sd181;\n        q = p >>> 8;\n        div256_181 = q + ((p[31] && (p[7:0] != 8'd0)) ? 32'sd1 : 32'sd0);\n    end\nendfunction\n\nreg        out_stg3_valid_q;\nreg [2:0]  out_stg3_idx_q;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    out_stg3_valid_q <= 1'b0;\n    out_stg3_idx_q   <= 3'b0;\nend\nelse\nbegin\n    out_stg3_valid_q <= out_stg2_valid_q;\n    out_stg3_idx_q   <= out_stg2_idx_q;\nend\n\nreg signed [31:0] block_out[0:7];\nreg signed [31:0] block_out_tmp;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    block_out[0] <= 32'b0;\n    block_out[1] <= 32'b0;\n    block_out[2] <= 32'b0;\n    block_out[3] <= 32'b0;\n    block_out[4] <= 32'b0;\n    block_out[5] <= 32'b0;\n    block_out[6] <= 32'b0;\n    block_out[7] <= 32'b0;\n    block_out_tmp <= 32'b0;\nend\nelse if (out_stg3_valid_q)\nbegin\n    if (out_stg3_idx_q == 3'd3)\n    begin\n        block_out[0] <= ((o_t0 + o_t7) >>> OUT_SHIFT);\n        block_out_tmp <= ((o_t0 - o_t7) >>> OUT_SHIFT); // block_out[7]\n        block_out[3] <= ((o_t3 + o_t4) >>> OUT_SHIFT);\n        block_out[4] <= ((o_t3 - o_t4) >>> OUT_SHIFT);\n    end\n\n    if (out_stg3_idx_q == 3'd6)\n        block_out[7] <= block_out_tmp;\n\n    if (out_stg3_idx_q == 3'd7)\n    begin\n        block_out[2] <= ((o_t2 + o_s5) >>> OUT_SHIFT);\n        block_out[5] <= ((o_t2 - o_s5) >>> OUT_SHIFT);\n        block_out[1] <= ((o_t1 + o_s6) >>> OUT_SHIFT);\n        block_out[6] <= ((o_t1 - o_s6) >>> OUT_SHIFT);\n    end\nend\n\nreg [7:0] valid_q;\n\nalways @ (posedge clk )\nif (rst)\n    valid_q  <= 8'b0;\nelse if (img_start_i)\n    valid_q  <= 8'b0;\nelse\n    valid_q <= {valid_q[6:0], out_stg3_valid_q};\n\nreg [5:0] ptr_q;\n\nalways @ (posedge clk )\nif (rst)\n    ptr_q <= 6'd0;\nelse if (img_start_i)\n    ptr_q <= 6'd0;\nelse if (outport_valid_o)\n    ptr_q <= ptr_q + 6'd1;\n\nassign outport_valid_o = valid_q[6];\nassign outport_data_o  = block_out[ptr_q[2:0]];\n\nassign outport_idx_o   = ptr_q;", new_string="// (x * 181) / 256 with 32-bit wrap then truncation toward zero\nfunction signed [31:0] div256_181;\n    input signed [31:0] x;\n    reg signed [31:0] p;\n    reg signed [31:0] q;\n    begin\n        p = x * 32'sd181;\n        q = p + ((p < 0) ? 32'sd255 : 32'sd0);\n        div256_181 = q >>> 8;\n    end\nendfunction\n\nreg        out_stg3_valid_q;\nreg [2:0]  out_stg3_idx_q;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    out_stg3_valid_q <= 1'b0;\n    out_stg3_idx_q   <= 3'b0;\nend\nelse\nbegin\n    out_stg3_valid_q <= out_stg2_valid_q;\n    out_stg3_idx_q   <= out_stg2_idx_q;\nend\n\nreg signed [31:0] block_out[0:7];\nreg signed [31:0] block_out_tmp;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    block_out[0] <= 32'b0;\n    block_out[1] <= 32'b0;\n    block_out[2] <= 32'b0;\n    block_out[3] <= 32'b0;\n    block_out[4] <= 32'b0;\n    block_out[5] <= 32'b0;\n    block_out[6] <= 32'b0;\n    block_out[7] <= 32'b0;\n    block_out_tmp <= 32'b0;\nend\nelse if (out_stg3_valid_q)\nbegin\n    if (out_stg3_idx_q == 3'd3)\n    begin\n        block_out[0] <= ((o_t0 + o_t7) >>> OUT_SHIFT);\n        block_out_tmp <= ((o_t0 - o_t7) >>> OUT_SHIFT); // block_out[7]\n        block_out[3] <= ((o_t3 + o_t4) >>> OUT_SHIFT);\n        block_out[4] <= ((o_t3 - o_t4) >>> OUT_SHIFT);\n    end\n\n    if (out_stg3_idx_q == 3'd6)\n        block_out[7] <= block_out_tmp;\n\n    if (out_stg3_idx_q == 3'd7)\n    begin\n        block_out[2] <= ((o_t2 + o_s5) >>> OUT_SHIFT);\n        block_out[5] <= ((o_t2 - o_s5) >>> OUT_SHIFT);\n        block_out[1] <= ((o_t1 + o_s6) >>> OUT_SHIFT);\n        block_out[6] <= ((o_t1 - o_s6) >>> OUT_SHIFT);\n    end\nend\n\nreg [7:0] valid_q;\n\nalways @ (posedge clk )\nif (rst)\n    valid_q  <= 8'b0;\nelse if (img_start_i)\n    valid_q  <= 8'b0;\nelse\n    valid_q <= {valid_q[6:0], out_stg3_valid_q};\n\nreg [5:0] ptr_q;\n\nalways @ (posedge clk )\nif (rst)\n    ptr_q <= 6'd0;\nelse if (img_start_i)\n    ptr_q <= 6'd0;\nelse if (outport_valid_o)\n    ptr_q <= ptr_q + 6'd1;\n\nassign outport_valid_o = valid_q[6];\nassign outport_data_o  = block_out[ptr_q[2:0]];\n\nassign outport_idx_o   = ptr_q;")
+
+[TOOL RESULT]
+[Step 42/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', old_string="// (x * 181) / 256 with 32-bit wrap then truncation toward zero\nfunction signed [31:0] div256_181;\n    input signed [31:0] x;\n    reg signed [31:0] p;\n    reg signed [31:0] q;\n    begin\n        p = x * 32'sd181;\n        q = p >>> 8;\n        div256_181 = q + ((p[31] && (p[7:0] != 8'd0)) ? 32'sd1 : 32'sd0);\n    end\nendfunction", new_string="// (x * 181) / 256 with 32-bit wrap then truncation toward zero\nfunction signed [31:0] div256_181;\n    input signed [31:0] x;\n    reg signed [31:0] p;\n    reg signed [31:0] q;\n    begin\n        p = x * 32'sd181;\n        q = p + ((p < 0) ? 32'sd255 : 32'sd0);\n        div256_181 = q >>> 8;\n    end\nendfunction")
+
+[TOOL RESULT]
+[Step 43/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> run_evaluation(filename='starting_point.v')
+
+[TOOL RESULT]
+[Step 44/60]
+=== Evaluation Result ===
+Correctness: PASS
+  Lint: OK
+  Sim:  OK
+  Checks (fails/tot): 0/20672
+Cost: OK
+  area_delay_product: 6136062.974249735
+  Metrics:
+    area_delay_product: 6136062.974249735
+    delay: 1431.4789
+    area: 4286.520027818597
+    power_probabilistic_fixed_clock: 0.0292
+    target_delay: 500.0
+    worst_slack: -936.81
+  Worst timing path:
+    Startpoint: u_idct_y.o_t5_6_$_NOT__Y_7_A_DFFHQNx1_ASAP7_75t_R_QN
+                (rising edge-triggered flip-flop clocked by clk)
+    Endpoint: u_idct_y.o_s6_$_NOT__Y_23_A_DFFHQNx1_ASAP7_75t_R_QN
+              (rising edge-triggered flip-flop clocked by clk)
+    Path Group: clk
+    Path Type: max
+    
+      Delay    Time   Description
+    ---------------------------------------------------------
+       0.00    0.00   clock clk (rise edge)
+       0.00    0.00   clock network delay (ideal)
+       0.00    0.00 ^ u_idct_y.o_t5_6_$_NOT__Y_7_A_DFFHQNx1_ASAP7_75t_R_QN/CLK (DFFHQNx1_ASAP7_75t_R)
+      81.10   81.10 ^ u_idct_y.o_t5_6_$_NOT__Y_7_A_DFFHQNx1_ASAP7_75t_R_QN/QN (DFFHQNx1_ASAP7_75t_R)
+      45.97  127.07 v _56849_/Y (NOR2xp33_ASAP7_75t_R)
+      29.76  156.83 v _56851_/Y (XOR2xp5_ASAP7_75t_R)
+      33.46  190.29 v _56852_/Y (XNOR2xp5_ASAP7_75t_R)
+      28.00  218.28 v _56853_/Y (XOR2xp5_ASAP7_75t_R)
+      33.77  252.05 v _56854_/Y (XNOR2xp5_ASAP7_75t_R)
+      25.55  277.60 ^ _56855_/Y (XNOR2xp5_ASAP7_75t_R)
+      36.86  314.46 ^ _56856_/Y (XOR2xp5_ASAP7_75t_R)
+      27.41  341.87 v _57169_/Y (NOR2xp33_ASAP7_75t_R)
+      41.85  383.72 ^ _57175_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      30.23  413.96 v _57176_/Y (MAJIxp5_ASAP7_75t_R)
+      46.19  460.14 ^ _57183_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      28.47  488.61 v _57187_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      38.41  527.02 ^ _57193_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      29.94  556.97 v _57194_/Y (MAJIxp5_ASAP7_75t_R)
+      46.22  603.19 ^ _57201_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      28.47  631.66 v _57205_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      38.41  670.07 ^ _57211_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      26.77  696.84 v _57212_/Y (MAJIxp5_ASAP7_75t_R)
+      45.21  742.05 ^ _57219_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      28.45  770.50 v _57223_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      38.41  808.90 ^ _57229_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      29.40  838.31 v _57230_/Y (MAJIxp5_ASAP7_75t_R)
+      30.63  868.94 ^ _57249_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      25.73  894.67 v _57266_/Y (XNOR2xp5_ASAP7_75t_R)
+      78.58  973.26 ^ _57288_/Y (NOR5xp2_ASAP7_75t_R)
+      84.91 1058.16 v _57333_/Y (NAND5xp2_ASAP7_75t_R)
+     110.12 1168.28 ^ _57387_/Y (NOR5xp2_ASAP7_75t_R)
+      67.46 1235.75 ^ _57434_/Y (AND5x1_ASAP7_75t_R)
+      52.05 1287.80 v _57485_/Y (NAND5xp2_ASAP7_75t_R)
+      29.97 1317.77 ^ _57502_/Y (NOR3x1_ASAP7_75t_R)
+      20.47 1338.23 v _57515_/Y (NAND2xp5_ASAP7_75t_R)
+      22.57 1360.81 ^ _57528_/Y (OAI211xp5_ASAP7_75t_R)
+      28.22 1389.03 ^ _57529_/Y (BUFx3_ASAP7_75t_R)
+      17.43 1406.46 v _57533_/Y (AOI221xp5_ASAP7_75t_R)
+      25.02 1431.48 v _57534_/Y (BUFx3_ASAP7_75t_R)
+       0.00 1431.48 v u_idct_y.o_s6_$_NOT__Y_23_A_DFFHQNx1_ASAP7_75t_R_QN/D (DFFHQNx1_ASAP7_75t_R)
+            1431.48   data arrival time
+    
+     500.00  500.00   clock clk (rise edge)
+       0.00  500.00   clock network delay (ideal)
+       0.00  500.00   clock reconvergence pessimism
+             500.00 ^ u_idct_y.o_s6_$_NOT__Y_23_A_DFFHQNx1_ASAP7_75t_R_QN/CLK (DFFHQNx1_ASAP7_75t_R)
+      -5.33  494.67   library setup time
+             494.67   data required time
+    ---------------------------------------------------------
+             494.67   data required time
+            -1431.48   data arrival time
+    ---------------------------------------------------------
+            -936.81   slack (VIOLATED)
+
+Best so far: 5815645.423477588 area_delay_product (eval 5)
+
+[ASSISTANT]
+Reverting to the exact eval-5 single-expression form which synthesized best.
+  -> edit_file(filename='starting_point.v', old_string="// (x * 181) / 256 with 32-bit wrap then truncation toward zero\nfunction signed [31:0] div256_181;\n    input signed [31:0] x;\n    reg signed [31:0] p;\n    reg signed [31:0] q;\n    begin\n        p = x * 32'sd181;\n        q = p + ((p < 0) ? 32'sd255 : 32'sd0);\n        div256_181 = q >>> 8;\n    end\nendfunction\n\nreg        out_stg3_valid_q;", new_string="// (x * 181) / 256 with 32-bit wrap then truncation toward zero\nfunction signed [31:0] div256_181;\n    input signed [31:0] x;\n    reg signed [31:0] p;\n    begin\n        p = x * 32'sd181;\n        div256_181 = (p + ((p < 0) ? 32'sd255 : 32'sd0)) >>> 8;\n    end\nendfunction\n\nreg        out_stg3_valid_q;")
+
+[TOOL RESULT]
+[Step 45/60]
+Error: old_string found 2 times — must match exactly once. Add more surrounding context to make it unique.
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', old_string="// (x * 181) / 256 with 32-bit wrap then truncation toward zero\nfunction signed [31:0] div256_181;\n    input signed [31:0] x;\n    reg signed [31:0] p;\n    reg signed [31:0] q;\n    begin\n        p = x * 32'sd181;\n        q = p + ((p < 0) ? 32'sd255 : 32'sd0);\n        div256_181 = q >>> 8;\n    end\nendfunction\n\nreg        out_stg3_valid_q;\nreg [2:0]  out_stg3_idx_q;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    out_stg3_valid_q <= 1'b0;\n    out_stg3_idx_q   <= 3'b0;\nend\nelse\nbegin\n    out_stg3_valid_q <= out_stg2_valid_q;\n    out_stg3_idx_q   <= out_stg2_idx_q;\nend\n\nreg signed [31:0] block_out[0:7];\nreg signed [31:0] block_out_tmp;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    block_out[0] <= 32'b0;\n    block_out[1] <= 32'b0;\n    block_out[2] <= 32'b0;\n    block_out[3] <= 32'b0;\n    block_out[4] <= 32'b0;\n    block_out[5] <= 32'b0;\n    block_out[6] <= 32'b0;\n    block_out[7] <= 32'b0;\n    block_out_tmp <= 32'b0;\nend\nelse if (out_stg3_valid_q)\nbegin\n    if (out_stg3_idx_q == 3'd3)\n    begin\n        block_out[0] <= ((o_t0 + o_t7) >>> OUT_SHIFT);\n        block_out_tmp <= ((o_t0 - o_t7) >>> OUT_SHIFT); // block_out[7]\n        block_out[3] <= ((o_t3 + o_t4) >>> OUT_SHIFT);\n        block_out[4] <= ((o_t3 - o_t4) >>> OUT_SHIFT);\n    end\n\n    if (out_stg3_idx_q == 3'd6)\n        block_out[7] <= block_out_tmp;\n\n    if (out_stg3_idx_q == 3'd7)\n    begin\n        block_out[2] <= ((o_t2 + o_s5) >>> OUT_SHIFT);\n        block_out[5] <= ((o_t2 - o_s5) >>> OUT_SHIFT);\n        block_out[1] <= ((o_t1 + o_s6) >>> OUT_SHIFT);\n        block_out[6] <= ((o_t1 - o_s6) >>> OUT_SHIFT);\n    end\nend\n\nreg [7:0] valid_q;\n\nalways @ (posedge clk )\nif (rst)\n    valid_q  <= 8'b0;\nelse if (img_start_i)\n    valid_q  <= 8'b0;\nelse\n    valid_q <= {valid_q[6:0], out_stg3_valid_q};\n\nreg [5:0] ptr_q;\n\nalways @ (posedge clk )\nif (rst)\n    ptr_q <= 6'd0;\nelse if (img_start_i)\n    ptr_q <= 6'd0;\nelse if (outport_valid_o)\n    ptr_q <= ptr_q + 6'd1;\n\nassign outport_valid_o = valid_q[6];\nassign outport_data_o  = block_out[ptr_q[2:0]];\n\nassign outport_idx_o   = ptr_q;", new_string="// (x * 181) / 256 with 32-bit wrap then truncation toward zero\nfunction signed [31:0] div256_181;\n    input signed [31:0] x;\n    reg signed [31:0] p;\n    begin\n        p = x * 32'sd181;\n        div256_181 = (p + ((p < 0) ? 32'sd255 : 32'sd0)) >>> 8;\n    end\nendfunction\n\nreg        out_stg3_valid_q;\nreg [2:0]  out_stg3_idx_q;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    out_stg3_valid_q <= 1'b0;\n    out_stg3_idx_q   <= 3'b0;\nend\nelse\nbegin\n    out_stg3_valid_q <= out_stg2_valid_q;\n    out_stg3_idx_q   <= out_stg2_idx_q;\nend\n\nreg signed [31:0] block_out[0:7];\nreg signed [31:0] block_out_tmp;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    block_out[0] <= 32'b0;\n    block_out[1] <= 32'b0;\n    block_out[2] <= 32'b0;\n    block_out[3] <= 32'b0;\n    block_out[4] <= 32'b0;\n    block_out[5] <= 32'b0;\n    block_out[6] <= 32'b0;\n    block_out[7] <= 32'b0;\n    block_out_tmp <= 32'b0;\nend\nelse if (out_stg3_valid_q)\nbegin\n    if (out_stg3_idx_q == 3'd3)\n    begin\n        block_out[0] <= ((o_t0 + o_t7) >>> OUT_SHIFT);\n        block_out_tmp <= ((o_t0 - o_t7) >>> OUT_SHIFT); // block_out[7]\n        block_out[3] <= ((o_t3 + o_t4) >>> OUT_SHIFT);\n        block_out[4] <= ((o_t3 - o_t4) >>> OUT_SHIFT);\n    end\n\n    if (out_stg3_idx_q == 3'd6)\n        block_out[7] <= block_out_tmp;\n\n    if (out_stg3_idx_q == 3'd7)\n    begin\n        block_out[2] <= ((o_t2 + o_s5) >>> OUT_SHIFT);\n        block_out[5] <= ((o_t2 - o_s5) >>> OUT_SHIFT);\n        block_out[1] <= ((o_t1 + o_s6) >>> OUT_SHIFT);\n        block_out[6] <= ((o_t1 - o_s6) >>> OUT_SHIFT);\n    end\nend\n\nreg [7:0] valid_q;\n\nalways @ (posedge clk )\nif (rst)\n    valid_q  <= 8'b0;\nelse if (img_start_i)\n    valid_q  <= 8'b0;\nelse\n    valid_q <= {valid_q[6:0], out_stg3_valid_q};\n\nreg [5:0] ptr_q;\n\nalways @ (posedge clk )\nif (rst)\n    ptr_q <= 6'd0;\nelse if (img_start_i)\n    ptr_q <= 6'd0;\nelse if (outport_valid_o)\n    ptr_q <= ptr_q + 6'd1;\n\nassign outport_valid_o = valid_q[6];\nassign outport_data_o  = block_out[ptr_q[2:0]];\n\nassign outport_idx_o   = ptr_q;")
+
+[TOOL RESULT]
+[Step 46/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> run_evaluation(filename='starting_point.v', target_delay=500)
+
+[TOOL RESULT]
+[Step 47/60]
+=== Evaluation Result ===
+Correctness: PASS
+  Lint: OK
+  Sim:  OK
+  Checks (fails/tot): 0/20672
+Cost: OK
+  area_delay_product: 6128209.488080927
+  Metrics:
+    area_delay_product: 6128209.488080927
+    delay: 1429.1364
+    area: 4288.05080332495
+    power_probabilistic_fixed_clock: 0.0291
+    target_delay: 500
+    worst_slack: -945.48
+  Worst timing path:
+    Startpoint: u_idct_y.o_t5_6_$_NOT__Y_4_A_DFFHQNx1_ASAP7_75t_R_QN
+                (rising edge-triggered flip-flop clocked by clk)
+    Endpoint: u_idct_y.o_s6_$_NOT__Y_20_A_DFFHQNx1_ASAP7_75t_R_QN
+              (rising edge-triggered flip-flop clocked by clk)
+    Path Group: clk
+    Path Type: max
+    
+      Delay    Time   Description
+    ---------------------------------------------------------
+       0.00    0.00   clock clk (rise edge)
+       0.00    0.00   clock network delay (ideal)
+       0.00    0.00 ^ u_idct_y.o_t5_6_$_NOT__Y_4_A_DFFHQNx1_ASAP7_75t_R_QN/CLK (DFFHQNx1_ASAP7_75t_R)
+      83.46   83.46 ^ u_idct_y.o_t5_6_$_NOT__Y_4_A_DFFHQNx1_ASAP7_75t_R_QN/QN (DFFHQNx1_ASAP7_75t_R)
+      45.45  128.91 v _56982_/Y (NOR2xp33_ASAP7_75t_R)
+      35.42  164.33 v _56984_/Y (XNOR2xp5_ASAP7_75t_R)
+      35.20  199.53 v _56986_/Y (XNOR2xp5_ASAP7_75t_R)
+      28.09  227.62 v _56987_/Y (XOR2xp5_ASAP7_75t_R)
+      32.33  259.96 v _56991_/Y (XNOR2xp5_ASAP7_75t_R)
+      30.48  290.43 v _56992_/Y (XOR2xp5_ASAP7_75t_R)
+      34.03  324.46 v _56999_/Y (XOR2x1_ASAP7_75t_R)
+      31.89  356.35 v _57000_/Y (AO22x2_ASAP7_75t_R)
+      38.73  395.08 ^ _57333_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      30.40  425.48 v _57334_/Y (MAJIxp5_ASAP7_75t_R)
+      46.22  471.70 ^ _57341_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      28.47  500.17 v _57345_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      39.13  539.30 ^ _57351_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      30.19  569.49 v _57352_/Y (MAJIxp5_ASAP7_75t_R)
+      46.26  615.75 ^ _57359_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      28.47  644.22 v _57363_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      38.41  682.63 ^ _57369_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      26.77  709.40 v _57370_/Y (MAJIxp5_ASAP7_75t_R)
+      45.21  754.61 ^ _57377_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      28.45  783.06 v _57381_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      38.41  821.46 ^ _57387_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      29.40  850.87 v _57388_/Y (MAJIxp5_ASAP7_75t_R)
+      42.22  893.09 ^ _57407_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      27.66  920.74 v _57424_/Y (XNOR2xp5_ASAP7_75t_R)
+      83.50 1004.24 ^ _57457_/Y (NOR5xp2_ASAP7_75t_R)
+      81.12 1085.36 v _57496_/Y (NAND5xp2_ASAP7_75t_R)
+      94.97 1180.33 ^ _57540_/Y (NOR5xp2_ASAP7_75t_R)
+      73.72 1254.05 ^ _57590_/Y (AND5x1_ASAP7_75t_R)
+      47.64 1301.68 v _57645_/Y (NAND5xp2_ASAP7_75t_R)
+      39.27 1340.95 ^ _57649_/Y (NOR2xp33_ASAP7_75t_R)
+      23.85 1364.80 ^ _57660_/Y (XNOR2xp5_ASAP7_75t_R)
+      17.78 1382.58 v _57665_/Y (AOI211xp5_ASAP7_75t_R)
+      22.73 1405.31 ^ _57666_/Y (AOI211xp5_ASAP7_75t_R)
+      23.82 1429.14 ^ _57667_/Y (BUFx2_ASAP7_75t_R)
+       0.00 1429.14 ^ u_idct_y.o_s6_$_NOT__Y_20_A_DFFHQNx1_ASAP7_75t_R_QN/D (DFFHQNx1_ASAP7_75t_R)
+            1429.14   data arrival time
+    
+     500.00  500.00   clock clk (rise edge)
+       0.00  500.00   clock network delay (ideal)
+       0.00  500.00   clock reconvergence pessimism
+             500.00 ^ u_idct_y.o_s6_$_NOT__Y_20_A_DFFHQNx1_ASAP7_75t_R_QN/CLK (DFFHQNx1_ASAP7_75t_R)
+     -16.34  483.66   library setup time
+             483.66   data required time
+    ---------------------------------------------------------
+             483.66   data required time
+            -1429.14   data arrival time
+    ---------------------------------------------------------
+            -945.48   slack (VIOLATED)
+
+Best so far: 5815645.423477588 area_delay_product (eval 5)
+
+[ASSISTANT]
+Let me check the current function forms and restore both to the exact eval-5 single-expression form.
+  -> read_file(filename='starting_point.v', offset=436, limit=16)
+
+[TOOL RESULT]
+[Step 48/60]
+    begin
+        o_s5 <= div256_181(o_t6_5); // 1/sqrt(2)
+        o_s6 <= div256_181(o_t5_6); // 1/sqrt(2)
+    end
+    endcase
+end
+
+// (x * 181) / 256 with 32-bit wrap then truncation toward zero
+function signed [31:0] div256_181;
+    input signed [31:0] x;
+    reg signed [31:0] p;
+    begin
+        p = x * 32'sd181;
+        div256_181 = (p + ((p < 0) ? 32'sd255 : 32'sd0)) >>> 8;
+    end
+endfunction
+
+... (showing lines 436-451 of 1388; use offset/limit for more)
+
+[ASSISTANT]
+Both functions are already in the eval-5 form; the difference was likely synthesis nondeterminism. I'll re-run the identical RTL to check reproducibility.
+  -> run_evaluation(filename='starting_point.v', target_delay=500)
+
+[TOOL RESULT]
+[Step 49/60]
+=== Evaluation Result ===
+Correctness: PASS
+  Lint: OK
+  Sim:  OK
+  Checks (fails/tot): 0/20672
+Cost: OK
+  area_delay_product: 6128209.488080927
+  Metrics:
+    area_delay_product: 6128209.488080927
+    delay: 1429.1364
+    area: 4288.05080332495
+    power_probabilistic_fixed_clock: 0.0291
+    target_delay: 500
+    worst_slack: -945.48
+  Worst timing path:
+    Startpoint: u_idct_y.o_t5_6_$_NOT__Y_4_A_DFFHQNx1_ASAP7_75t_R_QN
+                (rising edge-triggered flip-flop clocked by clk)
+    Endpoint: u_idct_y.o_s6_$_NOT__Y_20_A_DFFHQNx1_ASAP7_75t_R_QN
+              (rising edge-triggered flip-flop clocked by clk)
+    Path Group: clk
+    Path Type: max
+    
+      Delay    Time   Description
+    ---------------------------------------------------------
+       0.00    0.00   clock clk (rise edge)
+       0.00    0.00   clock network delay (ideal)
+       0.00    0.00 ^ u_idct_y.o_t5_6_$_NOT__Y_4_A_DFFHQNx1_ASAP7_75t_R_QN/CLK (DFFHQNx1_ASAP7_75t_R)
+      83.46   83.46 ^ u_idct_y.o_t5_6_$_NOT__Y_4_A_DFFHQNx1_ASAP7_75t_R_QN/QN (DFFHQNx1_ASAP7_75t_R)
+      45.45  128.91 v _56982_/Y (NOR2xp33_ASAP7_75t_R)
+      35.42  164.33 v _56984_/Y (XNOR2xp5_ASAP7_75t_R)
+      35.20  199.53 v _56986_/Y (XNOR2xp5_ASAP7_75t_R)
+      28.09  227.62 v _56987_/Y (XOR2xp5_ASAP7_75t_R)
+      32.33  259.96 v _56991_/Y (XNOR2xp5_ASAP7_75t_R)
+      30.48  290.43 v _56992_/Y (XOR2xp5_ASAP7_75t_R)
+      34.03  324.46 v _56999_/Y (XOR2x1_ASAP7_75t_R)
+      31.89  356.35 v _57000_/Y (AO22x2_ASAP7_75t_R)
+      38.73  395.08 ^ _57333_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      30.40  425.48 v _57334_/Y (MAJIxp5_ASAP7_75t_R)
+      46.22  471.70 ^ _57341_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      28.47  500.17 v _57345_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      39.13  539.30 ^ _57351_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      30.19  569.49 v _57352_/Y (MAJIxp5_ASAP7_75t_R)
+      46.26  615.75 ^ _57359_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      28.47  644.22 v _57363_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      38.41  682.63 ^ _57369_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      26.77  709.40 v _57370_/Y (MAJIxp5_ASAP7_75t_R)
+      45.21  754.61 ^ _57377_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      28.45  783.06 v _57381_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      38.41  821.46 ^ _57387_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      29.40  850.87 v _57388_/Y (MAJIxp5_ASAP7_75t_R)
+      42.22  893.09 ^ _57407_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      27.66  920.74 v _57424_/Y (XNOR2xp5_ASAP7_75t_R)
+      83.50 1004.24 ^ _57457_/Y (NOR5xp2_ASAP7_75t_R)
+      81.12 1085.36 v _57496_/Y (NAND5xp2_ASAP7_75t_R)
+      94.97 1180.33 ^ _57540_/Y (NOR5xp2_ASAP7_75t_R)
+      73.72 1254.05 ^ _57590_/Y (AND5x1_ASAP7_75t_R)
+      47.64 1301.68 v _57645_/Y (NAND5xp2_ASAP7_75t_R)
+      39.27 1340.95 ^ _57649_/Y (NOR2xp33_ASAP7_75t_R)
+      23.85 1364.80 ^ _57660_/Y (XNOR2xp5_ASAP7_75t_R)
+      17.78 1382.58 v _57665_/Y (AOI211xp5_ASAP7_75t_R)
+      22.73 1405.31 ^ _57666_/Y (AOI211xp5_ASAP7_75t_R)
+      23.82 1429.14 ^ _57667_/Y (BUFx2_ASAP7_75t_R)
+       0.00 1429.14 ^ u_idct_y.o_s6_$_NOT__Y_20_A_DFFHQNx1_ASAP7_75t_R_QN/D (DFFHQNx1_ASAP7_75t_R)
+            1429.14   data arrival time
+    
+     500.00  500.00   clock clk (rise edge)
+       0.00  500.00   clock network delay (ideal)
+       0.00  500.00   clock reconvergence pessimism
+             500.00 ^ u_idct_y.o_s6_$_NOT__Y_20_A_DFFHQNx1_ASAP7_75t_R_QN/CLK (DFFHQNx1_ASAP7_75t_R)
+     -16.34  483.66   library setup time
+             483.66   data required time
+    ---------------------------------------------------------
+             483.66   data required time
+            -1429.14   data arrival time
+    ---------------------------------------------------------
+            -945.48   slack (VIOLATED)
+
+Best so far: 5815645.423477588 area_delay_product (eval 5)
+
+[ASSISTANT]
+  -> read_file(filename='starting_point.v', limit=16, offset=1267)
+
+[TOOL RESULT]
+[Step 50/60]
+    begin
+        o_t0 <= mul0 - mul1; // s4
+        o_s5 <= mul2 - mul3;    
+    end
+    3'd5:
+    begin
+        o_t3 <= mul0 - mul1; // s2
+        o_t4 <= mul4; // s1
+        o_t5 <= o_t0 - o_s5;
+        o_t6 <= o_s7 - o_s6;
+    end
+    3'd6:
+    begin
+        o_t1 <= o_t4 + o_t3;
+        o_t2 <= o_t4 - o_t3;
+        o_t6_5 <= o_t6 - o_t5;
+
+... (showing lines 1267-1282 of 1388; use offset/limit for more)
+
+[ASSISTANT]
+  -> read_file(filename='starting_point.v', limit=14, offset=443)
+  -> read_file(filename='starting_point.v', limit=14, offset=1295)
+
+[TOOL RESULT]
+[Step 51/60]
+// (x * 181) / 256 with 32-bit wrap then truncation toward zero
+function signed [31:0] div256_181;
+    input signed [31:0] x;
+    reg signed [31:0] p;
+    begin
+        p = x * 32'sd181;
+        div256_181 = (p + ((p < 0) ? 32'sd255 : 32'sd0)) >>> 8;
+    end
+endfunction
+
+reg        out_stg3_valid_q;
+reg [2:0]  out_stg3_idx_q;
+
+always @ (posedge clk )
+
+... (showing lines 443-456 of 1388; use offset/limit for more)
+
+[TOOL RESULT]
+[Step 51/60]
+    input signed [31:0] x;
+    reg signed [31:0] p;
+    reg signed [31:0] q;
+    begin
+        p = x * 32'sd181;
+        q = p + ((p < 0) ? 32'sd255 : 32'sd0);
+        div256_181 = q >>> 8;
+    end
+endfunction
+
+reg        out_stg3_valid_q;
+reg [2:0]  out_stg3_idx_q;
+
+always @ (posedge clk )
+
+... (showing lines 1295-1308 of 1388; use offset/limit for more)
+
+[ASSISTANT]
+The y-pass still has the worse two-statement form. I'll revert it to the single expression matching eval 5.
+  -> edit_file(filename='starting_point.v', old_string="    input signed [31:0] x;\n    reg signed [31:0] p;\n    reg signed [31:0] q;\n    begin\n        p = x * 32'sd181;\n        q = p + ((p < 0) ? 32'sd255 : 32'sd0);\n        div256_181 = q >>> 8;\n    end\nendfunction", new_string="    input signed [31:0] x;\n    reg signed [31:0] p;\n    begin\n        p = x * 32'sd181;\n        div256_181 = (p + ((p < 0) ? 32'sd255 : 32'sd0)) >>> 8;\n    end\nendfunction")
+
+[TOOL RESULT]
+[Step 52/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+Now a structural win: split the `(x*181)/256` path into two pipeline stages and add one output-write stage, since the output streamer has several cycles of slack. This should roughly halve the 1.35 ns critical path. Implementing in the x-pass first.
+  -> edit_file(filename='starting_point.v', old_string="    default:\n    begin\n        o_s5 <= div256_181(o_t6_5); // 1/sqrt(2)\n        o_s6 <= div256_181(o_t5_6); // 1/sqrt(2)\n    end\n    endcase\nend\n\n// (x * 181) / 256 with 32-bit wrap then truncation toward zero\nfunction signed [31:0] div256_181;\n    input signed [31:0] x;\n    reg signed [31:0] p;\n    begin\n        p = x * 32'sd181;\n        div256_181 = (p + ((p < 0) ? 32'sd255 : 32'sd0)) >>> 8;\n    end\nendfunction\n\nreg        out_stg3_valid_q;\nreg [2:0]  out_stg3_idx_q;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    out_stg3_valid_q <= 1'b0;\n    out_stg3_idx_q   <= 3'b0;\nend\nelse\nbegin\n    out_stg3_valid_q <= out_stg2_valid_q;\n    out_stg3_idx_q   <= out_stg2_idx_q;\nend\n\nreg signed [31:0] block_out[0:7];\nreg signed [31:0] block_out_tmp;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    block_out[0] <= 32'b0;\n    block_out[1] <= 32'b0;\n    block_out[2] <= 32'b0;\n    block_out[3] <= 32'b0;\n    block_out[4] <= 32'b0;\n    block_out[5] <= 32'b0;\n    block_out[6] <= 32'b0;\n    block_out[7] <= 32'b0;\n    block_out_tmp <= 32'b0;\nend\nelse if (out_stg3_valid_q)\nbegin\n    if (out_stg3_idx_q == 3'd3)\n    begin\n        block_out[0] <= ((o_t0 + o_t7) >>> OUT_SHIFT);\n        block_out_tmp <= ((o_t0 - o_t7) >>> OUT_SHIFT); // block_out[7]\n        block_out[3] <= ((o_t3 + o_t4) >>> OUT_SHIFT);\n        block_out[4] <= ((o_t3 - o_t4) >>> OUT_SHIFT);\n    end\n\n    if (out_stg3_idx_q == 3'd6)\n        block_out[7] <= block_out_tmp;\n\n    if (out_stg3_idx_q == 3'd7)\n    begin\n        block_out[2] <= ((o_t2 + o_s5) >>> OUT_SHIFT);\n        block_out[5] <= ((o_t2 - o_s5) >>> OUT_SHIFT);\n        block_out[1] <= ((o_t1 + o_s6) >>> OUT_SHIFT);\n        block_out[6] <= ((o_t1 - o_s6) >>> OUT_SHIFT);\n    end\nend\n\nreg [7:0] valid_q;\n\nalways @ (posedge clk )\nif (rst)\n    valid_q  <= 8'b0;\nelse if (img_start_i)\n    valid_q  <= 8'b0;\nelse\n    valid_q <= {valid_q[6:0], out_stg3_valid_q};\n\nreg [5:0] ptr_q;\n\nalways @ (posedge clk )\nif (rst)\n    ptr_q <= 6'd0;\nelse if (img_start_i)\n    ptr_q <= 6'd0;\nelse if (outport_valid_o)\n    ptr_q <= ptr_q + 6'd1;\n\nassign outport_valid_o = valid_q[6];\nassign outport_data_o  = block_out[ptr_q[2:0]];\n\nassign outport_idx_o   = ptr_q;", new_string="    default:\n    begin\n        o_div_a <= o_t6_5 * 32'sd181; // 1/sqrt(2) stage 1\n        o_div_b <= o_t5_6 * 32'sd181;\n    end\n    endcase\nend\n\n// (x * 181) / 256 with 32-bit wrap then truncation toward zero\nfunction signed [31:0] div256_181;\n    input signed [31:0] p;\n    begin\n        div256_181 = (p + ((p < 0) ? 32'sd255 : 32'sd0)) >>> 8;\n    end\nendfunction\n\nreg        out_stg3_valid_q;\nreg [2:0]  out_stg3_idx_q;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    out_stg3_valid_q <= 1'b0;\n    out_stg3_idx_q   <= 3'b0;\nend\nelse\nbegin\n    out_stg3_valid_q <= out_stg2_valid_q;\n    out_stg3_idx_q   <= out_stg2_idx_q;\n    o_s5 <= div256_181(o_div_a);\n    o_s6 <= div256_181(o_div_b);\nend\n\nreg        out_stg4_valid_q;\nreg [2:0]  out_stg4_idx_q;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    out_stg4_valid_q <= 1'b0;\n    out_stg4_idx_q   <= 3'b0;\nend\nelse\nbegin\n    out_stg4_valid_q <= out_stg3_valid_q;\n    out_stg4_idx_q   <= out_stg3_idx_q;\nend\n\nreg signed [31:0] block_out[0:7];\nreg signed [31:0] block_out_tmp;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    block_out[0] <= 32'b0;\n    block_out[1] <= 32'b0;\n    block_out[2] <= 32'b0;\n    block_out[3] <= 32'b0;\n    block_out[4] <= 32'b0;\n    block_out[5] <= 32'b0;\n    block_out[6] <= 32'b0;\n    block_out[7] <= 32'b0;\n    block_out_tmp <= 32'b0;\nend\nelse if (out_stg3_valid_q)\nbegin\n    if (out_stg3_idx_q == 3'd3)\n    begin\n        block_out[0] <= ((o_t0 + o_t7) >>> OUT_SHIFT);\n        block_out_tmp <= ((o_t0 - o_t7) >>> OUT_SHIFT); // block_out[7]\n        block_out[3] <= ((o_t3 + o_t4) >>> OUT_SHIFT);\n        block_out[4] <= ((o_t3 - o_t4) >>> OUT_SHIFT);\n    end\n\n    if (out_stg3_idx_q == 3'd6)\n        block_out[7] <= block_out_tmp;\nend\nelse if (out_stg4_valid_q)\nbegin\n    if (out_stg4_idx_q == 3'd7)\n    begin\n        block_out[2] <= ((o_t2 + o_s5) >>> OUT_SHIFT);\n        block_out[5] <= ((o_t2 - o_s5) >>> OUT_SHIFT);\n        block_out[1] <= ((o_t1 + o_s6) >>> OUT_SHIFT);\n        block_out[6] <= ((o_t1 - o_s6) >>> OUT_SHIFT);\n    end\nend\n\nreg [7:0] valid_q;\n\nalways @ (posedge clk )\nif (rst)\n    valid_q  <= 8'b0;\nelse if (img_start_i)\n    valid_q  <= 8'b0;\nelse\n    valid_q <= {valid_q[6:0], out_stg4_valid_q};\n\nreg [5:0] ptr_q;\n\nalways @ (posedge clk )\nif (rst)\n    ptr_q <= 6'd0;\nelse if (img_start_i)\n    ptr_q <= 6'd0;\nelse if (outport_valid_o)\n    ptr_q <= ptr_q + 6'd1;\n\nassign outport_valid_o = valid_q[6];\nassign outport_data_o  = block_out[ptr_q[2:0]];\n\nassign outport_idx_o   = ptr_q;")
+
+[TOOL RESULT]
+[Step 53/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+I split the x-pass output pipeline. I'll add the missing pipeline registers, then evaluate x-only change before applying to y.
+  -> read_file(filename='starting_point.v', limit=30, offset=330)
+
+[TOOL RESULT]
+[Step 54/60]
+end
+
+reg        out_stg1_valid_q;
+reg [2:0]  out_stg1_idx_q;
+
+always @ (posedge clk )
+if (rst)
+begin
+    out_stg1_valid_q <= 1'b0;
+    out_stg1_idx_q   <= 3'b0;
+end
+else
+begin
+    out_stg1_valid_q <= out_stg0_valid_q;
+    out_stg1_idx_q   <= out_stg0_idx_q;
+end
+
+reg        out_stg2_valid_q;
+reg [2:0]  out_stg2_idx_q;
+
+always @ (posedge clk )
+if (rst)
+begin
+    out_stg2_valid_q <= 1'b0;
+    out_stg2_idx_q   <= 3'b0;
+end
+else
+begin
+    out_stg2_valid_q <= out_stg1_valid_q;
+    out_stg2_idx_q   <= out_stg1_idx_q;
+
+... (showing lines 330-359 of 1403; use offset/limit for more)
+
+[ASSISTANT]
+  -> read_file(filename='starting_point.v', limit=65, offset=360)
+
+[TOOL RESULT]
+[Step 55/60]
+end
+
+reg signed [31:0] o_s5;
+reg signed [31:0] o_s6;
+reg signed [31:0] o_s7;
+reg signed [31:0] o_t0;
+reg signed [31:0] o_t1;
+reg signed [31:0] o_t2;
+reg signed [31:0] o_t3;
+reg signed [31:0] o_t4;
+reg signed [31:0] o_t5;
+reg signed [31:0] o_t6;
+reg signed [31:0] o_t7;
+reg signed [31:0] o_t6_5;
+reg signed [31:0] o_t5_6;
+
+always @ (posedge clk )
+if (rst)
+begin
+    o_s5   <= 32'b0;
+    o_s6   <= 32'b0;
+    o_s7   <= 32'b0;
+    o_t0   <= 32'b0;
+    o_t1   <= 32'b0;
+    o_t2   <= 32'b0;
+    o_t3   <= 32'b0;
+    o_t4   <= 32'b0;
+    o_t5   <= 32'b0;
+    o_t6   <= 32'b0;
+    o_t7   <= 32'b0;
+    o_t6_5 <= 32'b0;
+    o_t5_6 <= 32'b0;
+end
+else
+begin
+    case (out_stg2_idx_q)
+    3'd0:
+    begin
+        o_t3 <= mul0 + mul1; // s3
+    end
+    3'd1:
+    begin
+        o_s7 <= mul0 + mul1;
+        o_s6 <= mul2 + mul3;
+        o_t0 <= mul4;        // s0
+    end
+    3'd2:
+    begin
+        o_t0 <= o_t0 + o_t3; // t0
+        o_t3 <= o_t0 - o_t3; // t3
+        o_t7 <= o_s6 + o_s7;
+    end
+    3'd3:
+    begin
+        o_t4 <= (mul0 - mul1) + (mul2 - mul3);
+    end
+    3'd4:
+    begin
+        o_t0 <= mul0 - mul1; // s4
+        o_s5 <= mul2 - mul3;    
+    end
+    3'd5:
+    begin
+        o_t3 <= mul0 - mul1; // s2
+        o_t4 <= mul4; // s1
+
+... (showing lines 360-424 of 1403; use offset/limit for more)
+
+[ASSISTANT]
+I'll clean up the x-pass pipeline restructure carefully, then verify it.
+  -> read_file(filename='starting_point.v', limit=60, offset=425)
+
+[TOOL RESULT]
+[Step 56/60]
+        o_t5 <= o_t0 - o_s5;
+        o_t6 <= o_s7 - o_s6;
+    end
+    3'd6:
+    begin
+        o_t1 <= o_t4 + o_t3;
+        o_t2 <= o_t4 - o_t3;
+        o_t6_5 <= o_t6 - o_t5;
+        o_t5_6 <= o_t5 + o_t6;
+    end
+    default:
+    begin
+        o_div_a <= o_t6_5 * 32'sd181; // 1/sqrt(2) stage 1
+        o_div_b <= o_t5_6 * 32'sd181;
+    end
+    endcase
+end
+
+// (x * 181) / 256 with 32-bit wrap then truncation toward zero
+function signed [31:0] div256_181;
+    input signed [31:0] p;
+    begin
+        div256_181 = (p + ((p < 0) ? 32'sd255 : 32'sd0)) >>> 8;
+    end
+endfunction
+
+reg        out_stg3_valid_q;
+reg [2:0]  out_stg3_idx_q;
+
+always @ (posedge clk )
+if (rst)
+begin
+    out_stg3_valid_q <= 1'b0;
+    out_stg3_idx_q   <= 3'b0;
+end
+else
+begin
+    out_stg3_valid_q <= out_stg2_valid_q;
+    out_stg3_idx_q   <= out_stg2_idx_q;
+    o_s5 <= div256_181(o_div_a);
+    o_s6 <= div256_181(o_div_b);
+end
+
+reg        out_stg4_valid_q;
+reg [2:0]  out_stg4_idx_q;
+
+always @ (posedge clk )
+if (rst)
+begin
+    out_stg4_valid_q <= 1'b0;
+    out_stg4_idx_q   <= 3'b0;
+end
+else
+begin
+    out_stg4_valid_q <= out_stg3_valid_q;
+    out_stg4_idx_q   <= out_stg3_idx_q;
+end
+
+reg signed [31:0] block_out[0:7];
+reg signed [31:0] block_out_tmp;
+
+... (showing lines 425-484 of 1403; use offset/limit for more)
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', old_string="reg signed [31:0] o_t6_5;\nreg signed [31:0] o_t5_6;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    o_s5   <= 32'b0;\n    o_s6   <= 32'b0;\n    o_s7   <= 32'b0;\n    o_t0   <= 32'b0;\n    o_t1   <= 32'b0;\n    o_t2   <= 32'b0;\n    o_t3   <= 32'b0;\n    o_t4   <= 32'b0;\n    o_t5   <= 32'b0;\n    o_t6   <= 32'b0;\n    o_t7   <= 32'b0;\n    o_t6_5 <= 32'b0;\n    o_t5_6 <= 32'b0;\nend\nelse\nbegin\n    case (out_stg2_idx_q)\n    3'd0:\n    begin\n        o_t3 <= mul0 + mul1; // s3\n    end\n    3'd1:\n    begin\n        o_s7 <= mul0 + mul1;\n        o_s6 <= mul2 + mul3;\n        o_t0 <= mul4;        // s0\n    end\n    3'd2:\n    begin\n        o_t0 <= o_t0 + o_t3; // t0\n        o_t3 <= o_t0 - o_t3; // t3\n        o_t7 <= o_s6 + o_s7;\n    end\n    3'd3:\n    begin\n        o_t4 <= (mul0 - mul1) + (mul2 - mul3);\n    end\n    3'd4:\n    begin\n        o_t0 <= mul0 - mul1; // s4\n        o_s5 <= mul2 - mul3;    \n    end\n    3'd5:\n    begin\n        o_t3 <= mul0 - mul1; // s2\n        o_t4 <= mul4; // s1\n        o_t5 <= o_t0 - o_s5;\n        o_t6 <= o_s7 - o_s6;\n    end\n    3'd6:\n    begin\n        o_t1 <= o_t4 + o_t3;\n        o_t2 <= o_t4 - o_t3;\n        o_t6_5 <= o_t6 - o_t5;\n        o_t5_6 <= o_t5 + o_t6;\n    end\n    default:\n    begin\n        o_div_a <= o_t6_5 * 32'sd181; // 1/sqrt(2) stage 1\n        o_div_b <= o_t5_6 * 32'sd181;\n    end\n    endcase\nend\n\n// (x * 181) / 256 with 32-bit wrap then truncation toward zero\nfunction signed [31:0] div256_181;\n    input signed [31:0] p;\n    begin\n        div256_181 = (p + ((p < 0) ? 32'sd255 : 32'sd0)) >>> 8;\n    end\nendfunction\n\nreg        out_stg3_valid_q;\nreg [2:0]  out_stg3_idx_q;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    out_stg3_valid_q <= 1'b0;\n    out_stg3_idx_q   <= 3'b0;\nend\nelse\nbegin\n    out_stg3_valid_q <= out_stg2_valid_q;\n    out_stg3_idx_q   <= out_stg2_idx_q;\n    o_s5 <= div256_181(o_div_a);\n    o_s6 <= div256_181(o_div_b);\nend", new_string="reg signed [31:0] o_t6_5;\nreg signed [31:0] o_t5_6;\nreg signed [31:0] o_div_a;\nreg signed [31:0] o_div_b;\nreg signed [31:0] o_s5_div;\nreg signed [31:0] o_s6_div;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    o_s5    <= 32'b0;\n    o_s6    <= 32'b0;\n    o_s7    <= 32'b0;\n    o_t0    <= 32'b0;\n    o_t1    <= 32'b0;\n    o_t2    <= 32'b0;\n    o_t3    <= 32'b0;\n    o_t4    <= 32'b0;\n    o_t5    <= 32'b0;\n    o_t6    <= 32'b0;\n    o_t7    <= 32'b0;\n    o_t6_5  <= 32'b0;\n    o_t5_6  <= 32'b0;\n    o_div_a <= 32'b0;\n    o_div_b <= 32'b0;\nend\nelse\nbegin\n    case (out_stg2_idx_q)\n    3'd0:\n    begin\n        o_t3 <= mul0 + mul1; // s3\n    end\n    3'd1:\n    begin\n        o_s7 <= mul0 + mul1;\n        o_s6 <= mul2 + mul3;\n        o_t0 <= mul4;        // s0\n    end\n    3'd2:\n    begin\n        o_t0 <= o_t0 + o_t3; // t0\n        o_t3 <= o_t0 - o_t3; // t3\n        o_t7 <= o_s6 + o_s7;\n    end\n    3'd3:\n    begin\n        o_t4 <= (mul0 - mul1) + (mul2 - mul3);\n    end\n    3'd4:\n    begin\n        o_t0 <= mul0 - mul1; // s4\n        o_s5 <= mul2 - mul3;    \n    end\n    3'd5:\n    begin\n        o_t3 <= mul0 - mul1; // s2\n        o_t4 <= mul4; // s1\n        o_t5 <= o_t0 - o_s5;\n        o_t6 <= o_s7 - o_s6;\n    end\n    3'd6:\n    begin\n        o_t1 <= o_t4 + o_t3;\n        o_t2 <= o_t4 - o_t3;\n        o_t6_5 <= o_t6 - o_t5;\n        o_t5_6 <= o_t5 + o_t6;\n    end\n    default:\n    begin\n        o_div_a <= o_t6_5 * 32'sd181; // 1/sqrt(2) stage 1\n        o_div_b <= o_t5_6 * 32'sd181;\n    end\n    endcase\nend\n\n// (x * 181) / 256 with 32-bit wrap then truncation toward zero\nfunction signed [31:0] div256_181;\n    input signed [31:0] p;\n    begin\n        div256_181 = (p + ((p < 0) ? 32'sd255 : 32'sd0)) >>> 8;\n    end\nendfunction\n\nreg        out_stg3_valid_q;\nreg [2:0]  out_stg3_idx_q;\n\nalways @ (posedge clk )\nif (rst)\nbegin\n    out_stg3_valid_q <= 1'b0;\n    out_stg3_idx_q   <= 3'b0;\n    o_s5_div <= 32'b0;\n    o_s6_div <= 32'b0;\nend\nelse\nbegin\n    out_stg3_valid_q <= out_stg2_valid_q;\n    out_stg3_idx_q   <= out_stg2_idx_q;\n    o_s5_div <= div256_181(o_div_a);\n    o_s6_div <= div256_181(o_div_b);\nend")
+
+[TOOL RESULT]
+[Step 57/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+I'll fix the block_out writes to use the new divided-value registers and verify the x-pass.
+  -> read_file(filename='starting_point.v', limit=55, offset=492)
+
+[TOOL RESULT]
+[Step 58/60]
+reg signed [31:0] block_out_tmp;
+
+always @ (posedge clk )
+if (rst)
+begin
+    block_out[0] <= 32'b0;
+    block_out[1] <= 32'b0;
+    block_out[2] <= 32'b0;
+    block_out[3] <= 32'b0;
+    block_out[4] <= 32'b0;
+    block_out[5] <= 32'b0;
+    block_out[6] <= 32'b0;
+    block_out[7] <= 32'b0;
+    block_out_tmp <= 32'b0;
+end
+else if (out_stg3_valid_q)
+begin
+    if (out_stg3_idx_q == 3'd3)
+    begin
+        block_out[0] <= ((o_t0 + o_t7) >>> OUT_SHIFT);
+        block_out_tmp <= ((o_t0 - o_t7) >>> OUT_SHIFT); // block_out[7]
+        block_out[3] <= ((o_t3 + o_t4) >>> OUT_SHIFT);
+        block_out[4] <= ((o_t3 - o_t4) >>> OUT_SHIFT);
+    end
+
+    if (out_stg3_idx_q == 3'd6)
+        block_out[7] <= block_out_tmp;
+end
+else if (out_stg4_valid_q)
+begin
+    if (out_stg4_idx_q == 3'd7)
+    begin
+        block_out[2] <= ((o_t2 + o_s5) >>> OUT_SHIFT);
+        block_out[5] <= ((o_t2 - o_s5) >>> OUT_SHIFT);
+        block_out[1] <= ((o_t1 + o_s6) >>> OUT_SHIFT);
+        block_out[6] <= ((o_t1 - o_s6) >>> OUT_SHIFT);
+    end
+end
+
+reg [7:0] valid_q;
+
+always @ (posedge clk )
+if (rst)
+    valid_q  <= 8'b0;
+else if (img_start_i)
+    valid_q  <= 8'b0;
+else
+    valid_q <= {valid_q[6:0], out_stg4_valid_q};
+
+reg [5:0] ptr_q;
+
+always @ (posedge clk )
+if (rst)
+    ptr_q <= 6'd0;
+else if (img_start_i)
+
+... (showing lines 492-546 of 1411; use offset/limit for more)
+
+[ASSISTANT]
+The x-pass is restructured. I'll evaluate x-only to verify correctness before mirroring in y.
+  -> run_evaluation(filename='starting_point.v', target_delay=500)
+
+[TOOL RESULT]
+[Step 59/60]
+=== Evaluation Result ===
+Correctness: FAIL
+  Lint: OK
+  Sim:  FAIL
+  Checks (fails/tot): 15367/20672
+  Sim output: TB_ERROR block=1 pos=1 expected_y=00000ffe actual_y=00000000
+TB_ERROR block=1 pos=9 expected_y=00000ffe actual_y=00000000
+TB_ERROR block=1 pos=17 expected_y=00000ffe actual_y=00000000
+TB_ERROR block .. Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/rtlscout-bench/runs/jpeg-adp/ergo-1.0/jpeg_idct_2d_verilog/amazon_ergo-1.0/20261201_215427/workspace/tb.sv:165: Verilog $stop
+Aborting...
+
+Cost: FAIL
+  Cost error: PPA extraction failed: Verilator simulation failed (rc=1); tail:
+block=322 pos=45 expected_y=00000296 actual_y=00000000
+TB_ERROR block=322 pos=53 expected_y=000000a3 actual_y=00000000
+TB_ERROR block=322 pos=61 expected_y=ffffff15 actual_y=00000000
+TB_ERROR block=322 pos=6 expected_y=fffffe61 actual_y=00000000
+TB_ERROR block=322 pos=14 expected_y=00000189 actual_y=00000000
+TB_ERROR block=322 pos=22 expected_y=fffffd84 actual_y=00000000
+TB_ERROR block=322 pos=30 expected_y=fffffea0 actual_y=00000000
+TB_ERROR block=322 pos=38 expected_y=0000012c actual_y=00000000
+TB_ERROR block=322 pos=46 expected_y=fffffd19 actual_y=00000000
+TB_ERROR block=322 pos=54 expected_y=00000069 actual_y=00000000
+TB_ERROR block=322 pos=62 expected_y=fffffe62 actual_y=00000000
+TB_ERROR block=322 pos=7 expected_y=fffffabd actual_y=fffffdcf
+TB_ERROR block=322 pos=15 expected_y=fffffea7 actual_y=fffffd7b
+TB_ERROR block=322 pos=23 expected_y=fffffd7f actual_y=fffffca6
+TB_ERROR block=322 pos=31 expected_y=fffffe56 actual_y=fffffd9d
+TB_ERROR block=322 pos=39 expected_y=fffffe0e actual_y=fffffeca
+TB_ERROR block=322 pos=47 expected_y=fffffd0b actual_y=fffffced
+TB_ERROR block=322 pos=55 expected_y=fffffe81 actual_y=fffffc18
+TB_ERROR block=322 pos=63 expected_y=00000092 actual_y=fffffe98
+TB_SUMMARY total=20672 errors=15367
+[22047000] %Fatal: tb.sv:165: Assertion failed in tb: FAIL
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/rtlscout-bench/runs/jpeg-adp/ergo-1.0/jpeg_idct_2d_verilog/amazon_ergo-1.0/20261201_215427/workspace/tb.sv:165: Verilog $stop
+Aborting...
+
+; see /tmp/ppa_worker_tw1s2meg/verilator_netlist_out.log
+
+Best so far: 5815645.423477588 area_delay_product (eval 5)
+
+[ASSISTANT]
+The `else if` chain starves the second write branch while valid is continuous. I'll make the output writes independent `if`s.
+  -> edit_file(filename='starting_point.v', old_string="    if (out_stg3_idx_q == 3'd6)\n        block_out[7] <= block_out_tmp;\nend\nelse if (out_stg4_valid_q)\nbegin\n    if (out_stg4_idx_q == 3'd7)\n    begin\n        block_out[2] <= ((o_t2 + o_s5) >>> OUT_SHIFT);\n        block_out[5] <= ((o_t2 - o_s5) >>> OUT_SHIFT);\n        block_out[1] <= ((o_t1 + o_s6) >>> OUT_SHIFT);\n        block_out[6] <= ((o_t1 - o_s6) >>> OUT_SHIFT);\n    end\nend", new_string="    if (out_stg3_idx_q == 3'd6)\n        block_out[7] <= block_out_tmp;\n\n    if (out_stg4_valid_q && out_stg4_idx_q == 3'd7)\n    begin\n        block_out[2] <= ((o_t2 + o_s5_div) >>> OUT_SHIFT);\n        block_out[5] <= ((o_t2 - o_s5_div) >>> OUT_SHIFT);\n        block_out[1] <= ((o_t1 + o_s6_div) >>> OUT_SHIFT);\n        block_out[6] <= ((o_t1 - o_s6_div) >>> OUT_SHIFT);\n    end\nend")
+
+[TOOL RESULT]
+[Step 60/60]
+Edited file: starting_point.v
+
+[USER]
+The design session is now over. Final result: PASS, best cost: 5.816e+06 area_delay_product.
+
+Please write a brief summary covering:
+1. What approaches did you try and what worked best?
+2. What optimizations had the most impact?
+3. What didn't work or caused regressions?
+4. Lessons learned and what you would do differently next time.
+
+Your design files are carried over to the next agent, so refer to them by filename where useful.
+Be concise and specific.
+
+[ASSISTANT]
+## 1. Approaches tried and best result
+
+- **Baseline:** `starting_point.v` passed all vectors (`0/20672` failures) at **9.4966e6** area-delay product (area 4273.69, delay 2222.10 ps). The critical path was the transpose RAM’s 32-word read mux, driven by a high-fanout address register.
+- **Best validated result:** **5.8156e6** (area 4290.62, delay 1355.43 ps), still `0/20672` failures.
+- The best configuration used exact-width arithmetic, a restructured transpose store, and cheap exact division by 256.
+
+## 2. Optimizations with the most impact
+
+1. **Transpose RAM restructuring + address replication** (`starting_point.v`, `jpeg_idct_transpose`):
+   - Packed pairs of 32-bit words into 64-bit rows (`mem0..mem3[0:15]`).
+   - Replicated `rd_addr_q` into four independent per-bank copies (`rd_addr_b0_q`…`b3_q`) with matching update logic, reducing fanout.
+   - This was the largest win: **9.50e6 → 6.22e6**, delay **2222 → 1439 ps**.
+2. **Narrowed multiplier operands** in both IDCT passes: `mul0_b`…`mul4_b` from 32 to 16 bits. This is exact because only 16-bit cosine constants are loaded, and the low 32 product bits are unchanged. Cost dropped to the best **5.8156e6**.
+3. **Replaced inferred division** `(p * 181) / 256` with the exact truncating-toward-zero form:
+   ```verilog
+   (p + ((p < 0) ? 32'sd255 : 32'sd0)) >>> 8
+   ```
+   Also simplified `ptr_conv(ptr_q)` to `{ptr_q[2:0], ptr_q[5:3]}`. These were roughly cost-neutral alone but removed divider/LUT logic.
+
+## 3. Regressions and failed experiments
+
+- Alternative `/256` formulations were worse:
+  - `q = p >>> 8; q + (p[31] && p[7:0] != 0)`: **6.359e6**, delay 1484 ps.
+  - Two-statement bias-then-shift form: **6.13e6**, delay ~1429 ps.
+- A late attempt to pipeline the x-pass division and output writes **broke correctness** (15,367 errors). The cause was an `else if` output-write chain starving writes during continuous valid, plus pipeline alignment mistakes. I changed the writes to independent `if`s, but that final experiment was **not re-evaluated**.
+- Therefore, the current `starting_point.v` contains unverified late edits; the best known-good version is the earlier single-stage x/y output pipeline with the narrow multipliers.
+
+## 4. Lessons for next time
+
+- Preserve exact cycle alignment when adding pipeline stages; the x/y output scheduler assumes specific `out_stg3_idx_q` timings.
+- Avoid `else if` priority chains for writes that must both happen during back-to-back valid traffic.
+- Revert early and save known-good snapshots under separate filenames; this run lost the clean best-source state.
+- Next steps: restore the eval-5 x-pass structure, then pipeline the **y-pass** multiply/division path carefully, or pipeline `o_t6_5` multiplication one stage earlier while keeping valid/data aligned.
+
+================================================================================
