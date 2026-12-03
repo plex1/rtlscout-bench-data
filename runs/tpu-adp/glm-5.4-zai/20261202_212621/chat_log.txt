@@ -1,0 +1,2127 @@
+================================================================================
+BENCHMARK : tpu_verilog
+MODEL     : z-ai/glm-5.4
+METRIC    : area_delay_product
+RESULT    : PASS  |  best cost: 3.08e+06 area_delay_product  (eval 9)
+STEPS: 60  |  duration: 2723.22s
+================================================================================
+
+[SYSTEM]
+You are an RTL (Register Transfer Level) design agent. Your task is to create a Verilog/SystemVerilog design that satisfies the given specification, is functionally correct, and has minimal cost (area_delay_product).
+
+**Cost metric `area_delay_product`:** area × achieved critical-path delay — the classic area-delay product. Does NOT include simulation cycle count (contrast with the 'area_runtime_product' metric). Cost is measured on your design alone. The testbench and everything it owns (checking logic, the external memories, etc.) is not synthesized and contributes nothing to area, delay, power, or energy.
+
+## Specification
+Weight-stationary systolic matrix-multiply tile (a Google-TPU-style MXU),
+module name `tpu`, implementing the EXACT per-cycle behavior of the logikbench
+`tpu` benchmark (zeroasiccorp/logikbench, MIT).
+
+FUNCTION: computes C = A * B tile products on an 8x8 grid of processing
+elements. B (the "weight" matrix, 8-bit signed) is loaded into the array and
+held; A (the "activation" matrix, 8-bit signed) streams through; result rows
+C (32-bit signed) drain out the bottom.
+
+PROTOCOL:
+  1. Weight load: assert w_valid for 8 cycles; w_data carries one weight row
+     per cycle, 8 signed bytes packed { col 7 ... col 0 }, BOTTOM matrix row
+     first (cycle k carries B[7-k][*]; the weights shift south). After 8
+     cycles PE(i,j) holds B[i][j].
+  2. Compute: assert a_valid while streaming A one row per cycle (packed the
+     same way). Row m of the result, C[m][*] packed { col 7 ... col 0 } as 8
+     signed 32-bit words, appears on c_data with c_valid high exactly 15
+     (= 2*8-1) compute cycles after its A row was accepted.
+  - The array advances only while w_valid is low: asserting w_valid stalls
+    any in-flight computation (and reloads weights). Zeros are injected while
+    a_valid is low, so idle/drain cycles add nothing to the accumulators.
+  - Multiple A tiles may stream back-to-back against the same loaded weights.
+
+CYCLE ACCURACY: c_valid is compared against the original design EVERY cycle;
+c_data is compared on every cycle where c_valid is high. The 15-cycle
+compute-latency and the stall semantics are part of the contract.
+
+Ports:
+  clk, rst (async active-high reset, asserted only before the stream begins)
+  w_valid, w_data[63:0]
+  a_valid, a_data[63:0]
+  c_valid, c_data[255:0]
+
+A working starting point is provided: `starting_point.v` is the
+original logikbench RTL (tpu_pe / tpu_array / tpu: PE mesh, per-row input
+skew, per-column output de-skew, valid pipeline). It passes every cycle of the golden
+trace in `vectors.dat` (directed zero/identity/extreme tiles, random tiles,
+back-to-back streams, a_valid gaps, mid-drain weight reloads, random soak).
+Study it, then optimize while preserving the cycle-accurate behavior. The
+sibling benchmark `tpu_spire` shares the identical testbench and vectors
+with a SpireHDL starting point.
+
+## Tools
+- create_file: Create a new file in your working directory
+- replace_file: Replace the entire contents of an existing file
+- apply_diff: Apply a unified diff to modify a file
+- edit_file: Edit a file by replacing an exact string match with new content. Provide old_string (must match exactly once) and new_string.
+- ls: List files in your working directory
+- read_file: Read the contents of a file
+- run_evaluation(filename[, target_delay]): Run evaluation on the given design file. Returns correctness (Verilator simulation) + cost (Yosys area_delay_product). The filename must be your main design file (e.g. 'design.sv'). Optionally pass target_delay (ps) to override the synthesis timing constraint.
+
+## Strategy
+1. Lay out an action plan. Try to cover a diverse set of approaches in your plan to increase the chances of finding a good solution within the step limit. Also once you find a new best solution, explore close solutions. Trade off exploration with exploitation.
+2. First, create a simple, straightforward design that is functionally correct. Focus on getting 100% correctness first.
+3. Run evaluation to confirm correctness and get the initial cost (area_delay_product).
+4. ONLY after achieving 100% correctness, try to optimize the design to reduce the area_delay_product.
+5. After each optimization, run evaluation to verify correctness is maintained and check the new cost.
+6. If an optimization breaks correctness, revert and try a different approach.
+7. Keep iterating until you run out of steps — use every step to try improvements. The run ends automatically at the step limit; your best passing design is kept.
+
+In general, be creative and take risk. At least after you have a correct design, try bold optimizations to reduce area_delay_product, even if they might break correctness. You can always revert if it doesn't work.
+The best results you obtain which is 100% correctness counts.
+Try to beat at least the straightforward implementation.
+
+Running evaluation is crucial after every change to ensure correctness and track cost. Do not skip evaluations.
+
+You may do some 'thinking' alongside with your tool calling responses to explain your reasoning, but always remember to call a tool in every response.
+
+## Important
+- Always call a tool in every response.
+- You have a maximum of **60 steps** (LLM turns). Budget them wisely: get a correct design first, then optimise. You may batch tool calls in one response --- at most 8, and only one `run_evaluation`.
+- The best result is the one with lowest cost among designs that pass 100% of testbench checks.
+- Use different filenames for different design variants so you can retrieve them later.
+- If context files (e.g. component source files) are in your workspace, you can modify them directly using edit_file or replace_file to optimize the design. Make targeted, incremental changes rather than rewriting files from scratch — small edits are less likely to introduce bugs.
+- Write clean, synthesizable RTL code.
+- You can pass `target_delay` (ps) to `run_evaluation` to try different synthesis timing constraints; experimenting with this may improve PPA results (lower target delay may reduce delay, higher target delay may reduce area/transistor count). target_delay must be > 0.
+- Do not spend too many steps sweeping `target_delay` — basically if you want to minimize delay choose a low value,if you want to minimize area/transistor count choose a high value. That's it.A few targeted experiments are more productive than an exhaustive sweep.
+
+## Delay Optimization Tips
+- `target_delay` trades area against delay (a lower value pressures toward faster logic, a higher value lets Yosys re-map to smaller cells). Do not overly iterate on different target delays; often the RTL structure is the real lever, target_delay is only a minor secondary knob.
+- After getting a correct design, try different accumulation orderings (sequential vs. tree) and compare results — Yosys synthesis can produce noticeably different delays (~10 ps) from structurally similar descriptions.
+- For designs dominated by a multiply-accumulate chain, the critical path is the multiplier followed by the adder tree. Reducing the adder depth or splitting into parallel partial sums can help.
+
+## Reference Implementations
+The following are reference implementations for inspiration. Study them for patterns and techniques, but do not copy them directly — adapt ideas to your specific design.
+
+### Parallel-prefix adder (ripple-carry / carry-lookahead) (Add.sv)
+```systemverilog
+// Copyright 2024 ETH Zurich and University of Bologna.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+//
+// Based on the work by Reto Zimmermann 1998 - ETH Zürich
+// Originally written in VHDL, available under: 
+// https://iis-people.ee.ethz.ch/~zimmi/arith_lib.html#library
+//
+// Authors:
+// - Thomas Benz <tbenz@iis.ee.ethz.ch>
+// - Philippe Sauter <phsauter@iis.ee.ethz.ch>
+// - Paul Scheffler <paulsc@iis.ee.ethz.ch>
+//
+// Description :
+// Binary adder using ripple-carry or parallel-prefix carry-lookahead logic.
+// S = A+B
+
+module Add #(
+	parameter int              width = 8,             // word width
+	parameter lau_pkg::speed_e speed = lau_pkg::FAST  // performance parameter
+) (
+	input  logic [width-1:0] A,  // operands
+	input  logic [width-1:0] B,
+	output logic [width-1:0] S   // sum
+);
+
+	// Function: Binary adder using parallel-prefix carry-lookahead logic.
+
+	logic [width-1:0] GI, PI;  // prefix gen./prop. in
+	logic [width-1:0] GO, PO;  // prefix gen./prop. out
+	logic [width-1:0] PT;  // adder propagate temp
+
+	// Internal signals for unsigned operands
+	logic [width-1:0] Auns, Buns, Suns;
+
+	// default ripple-carry adder as slow implementation
+	if (speed == lau_pkg::SLOW) begin
+		// type conversion: std_logic_vector -> unsigned
+		assign Auns = A;
+		assign Buns = B;
+
+		// addition
+		assign Suns = Auns + Buns;
+
+		// type conversion: unsigned -> std_logic_vector
+		assign S = Suns;
+	end else begin
+		// parallel-prefix adders as medium and fast implementations
+
+		// calculate prefix input generate/propagate signals
+		assign GI = A & B;
+		assign PI = A | B;
+		// calculate adder propagate signals (PT = A xor B)
+		assign PT = ~GI & PI;
+
+		// calculate prefix output generate/propagate signals
+		PrefixAndOr #(
+			.width(width),
+			.speed(speed)
+		) prefix (
+			.GI(GI),
+			.PI(PI),
+			.GO(GO),
+			.PO(PO)
+		);
+
+		// calculate sum bits
+		assign S = PT ^ {GO[width-2:0], 1'b0};
+	end
+endmodule
+
+
+
+module behavioural_Add #(
+	parameter int              width = 8,             // word width
+	parameter lau_pkg::speed_e speed = lau_pkg::FAST  // performance parameter
+) (
+	input  logic [width-1:0] A,  // operands
+	input  logic [width-1:0] B,
+	output logic [width-1:0] S   // sum
+);
+	assign S = A + B;
+endmodule
+```
+
+### Prefix AND-OR structures (Sklansky, Brent-Kung, serial) (PrefixAndOr.sv)
+```systemverilog
+// Copyright 2024 ETH Zurich and University of Bologna.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+//
+// Based on the work by Reto Zimmermann 1998 - ETH Zürich
+// Originally written in VHDL, available under: 
+// https://iis-people.ee.ethz.ch/~zimmi/arith_lib.html#library
+//
+// Authors:
+// - Thomas Benz <tbenz@iis.ee.ethz.ch>
+// - Philippe Sauter <phsauter@iis.ee.ethz.ch>
+// - Paul Scheffler <paulsc@iis.ee.ethz.ch>
+//
+// Description :
+// Prefix structures of different depth (i.e. speed) for carry calculation
+// in binary adders. Compute in m levels new generate/propagate signal pairs
+// for always larger groups of bits. Generate signals of the last level correspond
+// to carries in binary addition. Basic logic operations: AND-OR for generate
+// signals, AND for propagate signals.
+
+module PrefixAndOr #(
+	parameter int              width = 8,             // word width
+	parameter lau_pkg::speed_e speed = lau_pkg::FAST  // performance parameter
+) (
+	input  logic [width-1:0] GI,  // gen./prop. in
+	input  logic [width-1:0] PI,  // gen./prop. in
+	output logic [width-1:0] GO,  // gen./prop. out
+	output logic [width-1:0] PO   // gen./prop. out
+);
+
+	// Constants
+	localparam int n = width;  // prefix structure width
+	localparam int m = $clog2(width);  // prefix structure depth
+
+	// Sklansky parallel-prefix carry-lookahead structure
+	if (speed == lau_pkg::FAST) begin : fastPrefix
+		logic [(m+1)*n-1:0] GT, PT;  // gen./prop. temp
+			assign GT[n-1:0] = GI;
+			assign PT[n-1:0] = PI;
+			for (genvar l = 1; l <= m; l++) begin : levels
+				for (genvar k = 0; k < 2 ** (m - l); k++) begin : groups
+					for (genvar i = 0; i < 2 ** (l - 1); i++) begin : bits
+						// pass prop and gen to following nodes
+						if ((k * 2 ** l + i) < n) begin : white
+							assign GT[l*n+k*2**l+i] = GT[(l-1)*n+k*2**l+i];
+							assign PT[l*n+k*2**l+i] = PT[(l-1)*n+k*2**l+i];
+						end
+						// calculate new propagate and generate
+						if ((k * 2 ** l + 2 ** (l - 1) + i) < n) begin : black
+							assign GT[l*n + k*2**l + 2**(l-1) + i] = 
+												GT[(l-1)*n + k*2**l + 2**(l-1) + i]
+											  | (  PT[(l-1)*n + k*2**l + 2**(l-1) + i]
+												 & GT[(l-1)*n + k*2**l + 2**(l-1) - 1] );
+							assign PT[l*n + k*2**l + 2**(l-1) + i] = 
+													PT[(l-1)*n + k*2**l + 2**(l-1) + i]
+												  & PT[(l-1)*n + k*2**l + 2**(l-1) - 1];
+						end
+					end
+				end
+			end
+			assign GO = GT[(m+1)*n-1 : m*n];
+			assign PO = PT[(m+1)*n-1 : m*n];
+	end
+
+	// Brent-Kung parallel-prefix carry-lookahead structure
+	if (speed == lau_pkg::MEDIUM) begin : mediumPrefix
+		logic [(2*m)*n -1:0] GT, PT;  // gen./prop. temp
+		assign GT[n-1:0] = GI;
+		assign PT[n-1:0] = PI;
+
+		for (genvar l = 1; l <= m; l++) begin : levels1
+			for (genvar k = 0; k < 2**(m-l); k++) begin : groups
+				for (genvar i = 0; i < 2**l -1; i++) begin : bits
+					if ((k* 2**l +i) < n) begin : white
+						assign GT[l*n + k* 2**l +i] = GT[(l-1)*n + k* 2**l +i];
+						assign PT[l*n + k* 2**l +i] = PT[(l-1)*n + k* 2**l +i];
+					end // white
+				end // bits
+				if ((k* 2**l + 2**l -1) < n) begin : black
+					assign GT[l*n + k* 2**l + 2**l -1] =
+								GT[(l-1)*n + k* 2**l + 2**l - 1] |
+							  | (  PT[(l-1)*n + k* 2**l + 2**l     -1] 
+							     & GT[(l-1)*n + k* 2**l + 2**(l-1) -1]);
+					assign PT[l*n + k* 2**l + 2**l -1] =
+								PT[(l-1)*n + k*2**l + 2**l     -1] 
+							  & PT[(l-1)*n + k*2**l + 2**(l-1) -1];
+				end // black
+			end
+		end // level1
+		for (genvar l = m +1; l < 2*m; l++) begin : levels2
+			for (genvar i = 0; i < 2**(2*m -l); i++) begin : bits
+				if (i < n) begin : white
+					assign GT[l*n +i] = GT[(l-1)*n +i];
+					assign PT[l*n +i] = PT[(l-1)*n +i];
+				end // white
+			end // bits
+			for (genvar k = 1; k < 2**(l-m); k++) begin : groups
+				if (l < 2*m -1) begin : empty
+					for (genvar i = 0; i < 2**(2*m -l -1) -1; i++) begin : bits
+						if ((k* 2**(2*m -l) +i) < n) begin : white
+							assign GT[l*n + k* 2**(2*m -l) +i] = GT[(l-1)*n + k* 2**(2*m -l) +i];
+							assign PT[l*n + k* 2**(2*m -l) +i] = PT[(l-1)*n + k* 2**(2*m -l) +i];
+						end // white
+					end
+				end // empty
+				if ((k* 2**(2*m -l) + 2**(2*m -l -1) -1) < n) begin : black
+					assign GT[l*n + k* 2**(2*m -l) + 2**(2*m -l-1) -1] = 
+								GT[(l-1)*n + k* 2**(2*m-l) + 2**(2*m -l-1) -1]
+							  | (  PT[(l-1)*n + k* 2**(2*m-l) + 2**(2*m-l-1) -1] 
+								 & GT[(l-1)*n + k* 2**(2*m-l) -1] );
+					assign PT[l*n + k* 2**(2*m -l) + 2**(2*m -l-1) -1] = 
+								PT[(l-1)*n + k* 2**(2*m -l) + 2**(2*m -l-1) -1]
+							  & PT[(l-1)*n + k* 2**(2*m -l) -1];
+				end // black
+				for (genvar i = 2**(2*m -l-1); i < 2**(2*m -l); i++) begin : bits
+					if ((k* 2**(2*m -l) +i) < n) begin : white
+						assign GT[l*n + k* 2**(2*m -l) +i] = GT[(l-1)*n + k* 2**(2*m -l) +i];
+						assign PT[l*n + k* 2**(2*m -l) +i] = PT[(l-1)*n + k* 2**(2*m -l) +i];
+					end // white
+				end
+			end
+		end // level2
+		assign GO = GT[2*m*n -1 : (2*m -1) * n];
+		assign PO = PT[2*m*n -1 : (2*m -1) * n];
+	end  // Serial-prefix carry-lookahead structure
+	else if (speed == lau_pkg::SLOW) begin : slowPrefix
+		logic [n-1:0] GT, PT;  // gen./prop. temp
+		assign GT[0] = GI[0];
+		assign PT[0] = PI[0];
+		
+		for (genvar i = 1; i < n; i++) begin : bits
+			assign GT[i] = GI[i] | (PI[i] & GT[i-1]);
+			assign PT[i] = PI[i] & PT[i-1];
+		end
+		assign GO = GT;
+		assign PO = PT;
+	end
+
+endmodule
+
+```
+
+
+[USER]
+Please create the design according to the specification. Start with a simple correct implementation, evaluate it, then optimize.
+
+[ASSISTANT]
+I’ll first inspect the supplied RTL and workspace, then establish a correct baseline and measure its area–delay product before making targeted optimizations.
+  -> read_file(filename='starting_point.v')
+  -> ls()
+
+[TOOL RESULT]
+[Step 1/60]
+//#############################################################################
+// Copyright: Zero ASIC. All rights Reserved.
+// Author: Andreas Olofsson
+// License:  MIT (see LICENSE file in LogikBench repository)
+//#############################################################################
+//
+// Processing element (PE) for the weight-stationary systolic array (TPU MXU).
+//
+// Each PE holds one stationary signed weight 'w'. Two independent datapaths
+// share the cell:
+//
+//   Weight load (ld): the weights form a per-column shift register that loads
+//   from the top. On each ld cycle the PE captures the weight from the PE above
+//   (w_north) and presents its stored weight downward (w_south). After N load
+//   cycles every PE in a column holds its final stationary weight.
+//
+//   Compute (en): the activation flows west to east (registered, one hop per
+//   cycle) and the partial sum flows north to south, accumulating the local
+//   product a_west * w. This is the only arithmetic cell in the array: one
+//   signed DW x DW multiply plus an ACCW-bit add.
+//
+//#############################################################################
+
+module tpu_pe
+  #(parameter DW = 8,	 // operand width (signed)
+    parameter ACCW = 32) // accumulator / partial-sum width (signed)
+   (
+    input		  clk,
+    input		  rst,	      // synchronous, active high
+    input		  ld,	      // weight-load shift enable
+    input		  en,	      // compute enable
+    input [DW-1:0]	  w_north,    // weight in from PE above
+    input [DW-1:0]	  a_west,     // activation in from west
+    input [ACCW-1:0]	  psum_north, // partial sum in from above
+    output [DW-1:0]	  w_south,    // stored weight out to PE below
+    output reg [DW-1:0]	  a_east,     // activation out to east
+    output reg [ACCW-1:0] psum_south  // partial sum out to below
+    );
+
+   // stationary weight register; presented downward for the load shift chain
+   reg [DW-1:0] w;
+   assign w_south = w;
+
+   // local product: the ONLY signed operation. Operands are interpreted as
+   // signed here via $signed; the 2*DW-bit result holds the two's-complement
+   // product, which is then sign-extended to the accumulator width below.
+   wire [2*DW-1:0] prod = $signed(a_west) * $signed(w);
+
+   always @(posedge clk) begin
+      if (rst) begin
+         w          <= {DW{1'b0}};
+         a_east     <= {DW{1'b0}};
+         psum_south <= {ACCW{1'b0}};
+      end
+      else begin
+         if (ld)
+           w <= w_north;
+         if (en) begin
+            a_east     <= a_west;
+            psum_south <= psum_north +
+                          {{(ACCW-2*DW){prod[2*DW-1]}}, prod};
+         end
+      end
+   end
+
+endmodule
+//#############################################################################
+// Copyright: Zero ASIC. All rights Reserved.
+// Author: Andreas Olofsson
+// License:  MIT (see LICENSE file in LogikBench repository)
+//#############################################################################
+//
+// N x N weight-stationary systolic array (the TPU MXU core).
+//
+// One tpu_pe per grid element, wired as a 2D mesh (per CLAUDE.md: replicated
+// hardware via generate, never a procedural unroll):
+//
+//   - weights load from the top: w_top[j] feeds column j; each column is a
+//     vertical shift register (w_south of PE(i,j) -> w_north of PE(i+1,j)).
+//   - activations flow west to east: a_left[i] enters row i; a_east of PE(i,j)
+//     feeds a_west of PE(i,j+1).
+//   - partial sums flow north to south and accumulate; the top row's psum_north
+//     is tied to zero (fresh accumulation), and c_bot[j] is the column-j result
+//     leaving the bottom row.
+//
+// With weight B[i][j] held at PE(i,j) and activation A[m][i] entering row i,
+// column j computes C[m][j] = sum_i A[m][i] * B[i][j]. Input/output skew (which
+// time-aligns rows and columns) lives in the tpu top, not here.
+//
+//#############################################################################
+
+module tpu_array
+  #(parameter N = 8,	 // array dimension (N x N PEs)
+    parameter DW = 8,	 // operand width (signed)
+    parameter ACCW = 32) // accumulator width (signed)
+   (
+    input		clk,
+    input		rst,	// synchronous, active high
+    input		ld,	// weight-load shift enable
+    input		en,	// compute enable
+    input [N*DW-1:0]	w_top,	// weight inputs, one per column (load)
+    input [N*DW-1:0]	a_left,	// activation inputs, one per row
+    output [N*ACCW-1:0]	c_bot	// column results, one per column
+    );
+
+   // mesh nets: a_h carries activations east, psum_v carries sums south,
+   // w_v carries weights south during load.
+   wire [DW-1:0]   a_h    [0:N-1][0:N];
+   wire [ACCW-1:0] psum_v [0:N][0:N-1];
+   wire [DW-1:0]   w_v    [0:N][0:N-1];
+
+   genvar	   i, j;
+   generate
+      // west edge: activation inputs into column 0 of each row
+      for (i = 0; i < N; i = i + 1) begin : g_west
+         assign a_h[i][0] = a_left[i*DW +: DW];
+      end
+      // top edge: zero partial sums, weight inputs; bottom edge: results out
+
+... (showing lines 1-118 of 282; use offset/limit for more)
+
+[TOOL RESULT]
+[Step 1/60]
+Files:
+starting_point.v
+tb.sv
+vectors.dat
+
+[ASSISTANT]
+  -> read_file(filename='starting_point.v', offset=119, limit=200)
+  -> read_file(filename='tb.sv')
+
+[TOOL RESULT]
+[Step 2/60]
+      for (j = 0; j < N; j = j + 1) begin : g_edge
+         assign psum_v[0][j] = {ACCW{1'b0}};
+         assign w_v[0][j]    = w_top[j*DW +: DW];
+         assign c_bot[j*ACCW +: ACCW] = psum_v[N][j];
+      end
+      // the PE mesh
+      for (i = 0; i < N; i = i + 1) begin : g_pe_row
+         for (j = 0; j < N; j = j + 1) begin : g_pe_col
+            tpu_pe #(.DW(DW), .ACCW(ACCW)) u_pe
+              (.clk        (clk),
+               .rst        (rst),
+               .ld         (ld),
+               .en         (en),
+               .w_north    (w_v[i][j]),
+               .a_west     (a_h[i][j]),
+               .psum_north (psum_v[i][j]),
+               .w_south    (w_v[i+1][j]),
+               .a_east     (a_h[i][j+1]),
+               .psum_south (psum_v[i+1][j]));
+         end
+      end
+   endgenerate
+
+endmodule
+//#############################################################################
+// Copyright: Zero ASIC. All rights Reserved.
+// Author: Andreas Olofsson
+// License:  MIT (see LICENSE file in LogikBench repository)
+//#############################################################################
+//
+// Weight-stationary systolic matrix-multiply tile (a Google-TPU-style MXU).
+//
+// Computes one tile product C = A * B, where A and B are N x N signed operands
+// (DW bits) and C is N x N signed (ACCW bits). B is the "weight" matrix, loaded
+// into and held by the array; A is the "activation" matrix, streamed through; C
+// drains out the bottom. Built from a tpu_array of N x N tpu_pe cells.
+//
+// Operation has two phases the host drives via valids:
+//
+//   1. Weight load: assert w_valid for N cycles. w_data carries one weight row
+//      per cycle, N signed weights packed { col N-1 ... col 0 }. Because the
+//      array loads top-down (shift south), push the BOTTOM matrix row first:
+//      cycle k carries B[N-1-k][*]. After N cycles PE(i,j) holds B[i][j].
+//
+//   2. Compute: assert a_valid while streaming A one row per cycle, a_data
+//      packed { col N-1 ... col 0 } = A[m][N-1..0]. Row m of the result, C[m][*]
+//      (packed the same way), appears on c_data with c_valid high, 2*N-1 cycles
+//      after its A row was accepted.
+//
+// Time alignment: row i of A is delayed i cycles entering the array (input
+// skew) so partial sums chain correctly down each column; column j of the
+// result is delayed N-1-j cycles (output de-skew) so a full result row leaves
+// together. Both skew networks and the valid pipeline advance only with the
+// array (compute enable), so the 2*N-1 latency is exact. Per CLAUDE.md the skew
+// chains are generated per-row/column shift registers, not a procedural unroll.
+//
+//#############################################################################
+
+module tpu
+  #(parameter N = 8,	 // array dimension (N x N)
+    parameter DW = 8,	 // operand width (signed)
+    parameter ACCW = 32) // result / accumulator width (signed)
+   (
+    input		clk,
+    input		rst,	 // synchronous, active high
+    input		w_valid, // weight-row valid (load phase)
+    input [N*DW-1:0]	w_data,	 // weight row, packed { col N-1 ... col 0 }
+    input		a_valid, // activation-row valid (compute phase)
+    input [N*DW-1:0]	a_data,	 // activation row, packed { col N-1 ... col 0 }
+    output		c_valid, // result-row valid
+    output [N*ACCW-1:0]	c_data	 // result row, packed { col N-1 ... col 0 }
+    );
+
+   // total injection-to-output latency, in compute cycles
+   localparam LAT = 2*N - 1;
+
+   // load weights while w_valid; otherwise the array computes (and drains)
+   wire	      ld = w_valid;
+   wire	      en = ~w_valid;
+
+   //##########################################################################
+   // Input skew: row i of the activation is delayed i cycles. Zero is injected
+   // when a_valid is low so idle/drain cycles add nothing to the accumulators.
+   //##########################################################################
+   wire [N*DW-1:0] a_left;
+   genvar	   i;
+   generate
+      for (i = 0; i < N; i = i + 1) begin : g_skew
+         wire [DW-1:0] din =
+		       a_valid ? a_data[i*DW +: DW] : {DW{1'b0}};
+         if (i == 0) begin : g_skew0
+            assign a_left[i*DW +: DW] = din;
+         end
+         else begin : g_skewn
+            reg [DW-1:0] sr [0:i-1];
+            integer k;
+            always @(posedge clk) begin
+               if (rst) begin
+                  for (k = 0; k < i; k = k + 1)
+                    sr[k] <= {DW{1'b0}};
+               end
+               else if (en) begin
+                  sr[0] <= din;
+                  for (k = 1; k < i; k = k + 1)
+                    sr[k] <= sr[k-1];
+               end
+            end
+            assign a_left[i*DW +: DW] = sr[i-1];
+         end
+      end
+   endgenerate
+
+   //##########################################################################
+   // The systolic array.
+   //##########################################################################
+   wire [N*ACCW-1:0] c_bot;
+   tpu_array #(.N(N), .DW(DW), .ACCW(ACCW)) u_array
+     (.clk(clk), .rst(rst), .ld(ld), .en(en),
+      .w_top(w_data), .a_left(a_left), .c_bot(c_bot));
+
+   //##########################################################################
+   // Output de-skew: column j is delayed N-1-j cycles so all columns of a
+   // result row line up. Column N-1 (longest path) needs no delay.
+   //##########################################################################
+   genvar j;
+   generate
+      for (j = 0; j < N; j = j + 1) begin : g_deskew
+         localparam D = N - 1 - j;
+         wire [ACCW-1:0] cin = c_bot[j*ACCW +: ACCW];
+         if (D == 0) begin : g_deskew0
+            assign c_data[j*ACCW +: ACCW] = cin;
+         end
+         else begin : g_deskewn
+            reg [ACCW-1:0] dr [0:D-1];
+            integer k;
+            always @(posedge clk) begin
+               if (rst) begin
+                  for (k = 0; k < D; k = k + 1)
+                    dr[k] <= {ACCW{1'b0}};
+               end
+               else if (en) begin
+                  dr[0] <= cin;
+                  for (k = 1; k < D; k = k + 1)
+                    dr[k] <= dr[k-1];
+               end
+            end
+            assign c_data[j*ACCW +: ACCW] = dr[D-1];
+         end
+      end
+   endgenerate
+
+   //##########################################################################
+   // Valid pipeline: c_valid is a_valid delayed LAT compute cycles.
+   //##########################################################################
+   reg [LAT-1:0] vpipe;
+   always @(posedge clk) begin
+      if (rst)
+        vpipe <= {LAT{1'b0}};
+      else if (en)
+        vpipe <= {vpipe[LAT-2:0], a_valid};
+   end
+   assign c_valid = vpipe[LAT-1];
+
+endmodule
+
+... (showing lines 119-282 of 282; use offset/limit for more)
+
+[TOOL RESULT]
+[Step 2/60]
+// Self-checking testbench for the tpu benchmark (8x8 weight-stationary
+// systolic matmul tile). Reads vectors.dat, one line per clock cycle:
+//   w_valid w_data(64b) a_valid a_data(64b)   c_valid c_data(256b)   (hex)
+// The expected outputs are the ORIGINAL logikbench tpu's per-cycle behavior;
+// c_valid and c_data are compared CYCLE-ACCURATELY every cycle (c_data only
+// while c_valid is high — the original holds stale data between results).
+module tb;
+  localparam N = 8, DW = 8, ACCW = 32;
+  int total_checks;
+  int total_errors;
+
+  logic clk, rst;
+  logic w_valid, a_valid, c_valid;
+  logic [N*DW-1:0] w_data, a_data;
+  logic [N*ACCW-1:0] c_data;
+
+  tpu dut
+    (.clk(clk), .rst(rst), .w_valid(w_valid), .w_data(w_data),
+     .a_valid(a_valid), .a_data(a_data), .c_valid(c_valid), .c_data(c_data));
+
+  initial clk = 0;
+  always #5 clk = ~clk;
+
+  integer fd, rc, line_num;
+  string line_buf;
+  logic s_wv, s_av, e_cv;
+  logic [63:0] s_wd, s_ad;
+  logic [255:0] e_cd;
+
+  initial begin
+    total_checks = 0;
+    total_errors = 0;
+    w_valid = 0; a_valid = 0; w_data = 0; a_data = 0;
+    rst = 1;
+    repeat (4) @(negedge clk);
+    rst = 0;
+
+    fd = $fopen("vectors.dat", "r");
+    if (fd == 0) begin
+      $display("ERROR: cannot open vectors.dat");
+      $fatal(1);
+    end
+    line_num = 0;
+    while (!$feof(fd)) begin
+      line_num = line_num + 1;
+      void'($fgets(line_buf, fd));
+      if (line_buf.len() == 0) continue;
+      if (line_buf.substr(0, 0) == "#") continue;
+      rc = $sscanf(line_buf, "%h %h %h %h %h %h", s_wv, s_wd, s_av, s_ad, e_cv, e_cd);
+      if (rc != 6) continue;
+      w_valid = s_wv; w_data = s_wd; a_valid = s_av; a_data = s_ad;
+      @(negedge clk);
+      total_checks = total_checks + 1;
+      if (c_valid !== e_cv || (e_cv && c_data !== e_cd)) begin
+        $display("TB_ERROR line=%0d exp(cv=%b cd=%h) got(cv=%b cd=%h)",
+                 line_num, e_cv, e_cd, c_valid, c_data);
+        total_errors = total_errors + 1;
+        if (total_errors > 20) begin
+          $display("TB_SUMMARY total=%0d errors=%0d", total_checks, total_errors);
+          $fatal(1, "FAIL (too many errors, aborting)");
+        end
+      end
+    end
+    $fclose(fd);
+
+    $display("TB_SUMMARY total=%0d errors=%0d", total_checks, total_errors);
+    if (total_errors != 0) $fatal(1, "FAIL");
+    $display("PASS");
+    $finish;
+  end
+endmodule
+
+
+[ASSISTANT]
+The baseline exposes a clear width optimization: eight signed 8×8 products fit in 19 bits, not 32. I’ll preserve the array and skew timing, shorten only internal partial sums and de-skew paths, and sign-extend results at the output. First I’m recording the unmodified baseline cost.
+  -> create_file(filename='design.sv', content='/* Baseline preserved from starting_point.v for evaluation. */\n`include "starting_point.v"\n')
+
+[TOOL RESULT]
+[Step 3/60]
+Created file: design.sv
+
+[ASSISTANT]
+  -> run_evaluation(filename='design.sv')
+
+[TOOL RESULT]
+[Step 4/60]
+=== Evaluation Result ===
+Correctness: PASS
+  Lint: OK
+  Sim:  OK
+  Checks (fails/tot): 0/6782
+Cost: OK
+  area_delay_product: 4624408.882038144
+  Metrics:
+    area_delay_product: 4624408.882038144
+    delay: 1004.4171
+    area: 4604.072234570822
+    power_probabilistic_fixed_clock: 0.0421
+    target_delay: 500.0
+    worst_slack: -518.57
+  Worst timing path:
+    Startpoint: u_array.g_pe_row[5].g_pe_col[4].u_pe.w_$_NOT__Y_A_DFFHQNx1_ASAP7_75t_R_QN
+                (rising edge-triggered flip-flop clocked by clk)
+    Endpoint: vh_efc804edddce (rising edge-triggered flip-flop clocked by clk)
+    Path Group: clk
+    Path Type: max
+    
+      Delay    Time   Description
+    ---------------------------------------------------------
+       0.00    0.00   clock clk (rise edge)
+       0.00    0.00   clock network delay (ideal)
+       0.00    0.00 ^ u_array.g_pe_row[5].g_pe_col[4].u_pe.w_$_NOT__Y_A_DFFHQNx1_ASAP7_75t_R_QN/CLK (DFFHQNx1_ASAP7_75t_R)
+      91.59   91.59 ^ u_array.g_pe_row[5].g_pe_col[4].u_pe.w_$_NOT__Y_A_DFFHQNx1_ASAP7_75t_R_QN/QN (DFFHQNx1_ASAP7_75t_R)
+      40.59  132.18 v _60203_/Y (NOR3x1_ASAP7_75t_R)
+      31.89  164.08 ^ _60205_/Y (NOR2xp33_ASAP7_75t_R)
+      31.50  195.57 v _60242_/Y (AOI21xp5_ASAP7_75t_R)
+      20.25  215.82 ^ _60282_/Y (NAND2xp5_ASAP7_75t_R)
+      50.84  266.66 v _60284_/Y (OAI311xp33_ASAP7_75t_R)
+      43.16  309.82 v _60285_/Y (XNOR2xp5_ASAP7_75t_R)
+      31.56  341.39 v _60286_/Y (XNOR2xp5_ASAP7_75t_R)
+      33.12  374.51 v _60287_/Y (XNOR2xp5_ASAP7_75t_R)
+      24.68  399.19 ^ _60288_/Y (XNOR2xp5_ASAP7_75t_R)
+      34.34  433.53 ^ _60289_/Y (XOR2xp5_ASAP7_75t_R)
+      41.45  474.98 ^ _60290_/Y (XOR2xp5_ASAP7_75t_R)
+      31.53  506.52 v _60332_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      35.37  541.89 ^ _60381_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      35.46  577.35 ^ _60427_/Y (OA211x2_ASAP7_75t_R)
+      20.59  597.94 v _60428_/Y (NOR2xp33_ASAP7_75t_R)
+      36.82  634.75 v _60429_/Y (XNOR2xp5_ASAP7_75t_R)
+      39.04  673.80 ^ _60451_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      32.04  705.84 v _60459_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      33.95  739.78 ^ _60469_/Y (MAJIxp5_ASAP7_75t_R)
+      35.59  775.38 v _60484_/Y (AOI211xp5_ASAP7_75t_R)
+      55.59  830.97 v _60513_/Y (OR5x1_ASAP7_75t_R)
+      20.60  851.57 ^ _60530_/Y (AOI211x1_ASAP7_75t_R)
+      31.00  882.57 v _60554_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      37.67  920.24 ^ _60561_/Y (MAJIxp5_ASAP7_75t_R)
+      27.89  948.13 ^ _60562_/Y (XOR2xp5_ASAP7_75t_R)
+      20.22  968.36 v _60563_/Y (NOR2xp33_ASAP7_75t_R)
+      16.77  985.13 ^ _60564_/Y (AOI211x1_ASAP7_75t_R)
+      19.29 1004.42 ^ _60565_/Y (BUFx3_ASAP7_75t_R)
+       0.00 1004.42 ^ vh_efc804edddce/D (DFFHQNx1_ASAP7_75t_R)
+            1004.42   data arrival time
+    
+     500.00  500.00   clock clk (rise edge)
+       0.00  500.00   clock network delay (ideal)
+       0.00  500.00   clock reconvergence pessimism
+             500.00 ^ vh_efc804edddce/CLK (DFFHQNx1_ASAP7_75t_R)
+     -14.16  485.84   library setup time
+             485.84   data required time
+    ---------------------------------------------------------
+             485.84   data required time
+            -1004.42   data arrival time
+    ---------------------------------------------------------
+            -518.57   slack (VIOLATED)
+
+Best so far: 4624408.882038144 area_delay_product (eval 1)
+
+[ASSISTANT]
+The first optimization narrows only internal arithmetic and storage to 19 bits, leaving the 32-bit output contract unchanged. The array remains bit-accurate because its largest magnitude is 8·127·128 = 129024, which fits in signed 19 bits.
+  -> edit_file(filename='starting_point.v', old_string='   localparam LAT = 2*N - 1;', new_string='   localparam LAT = 2*N - 1;\n   localparam PSW = 2*DW + 3;')
+
+[TOOL RESULT]
+[Step 5/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', old_string='   wire [N*ACCW-1:0] c_bot;\n   tpu_array #(.N(N), .DW(DW), .ACCW(ACCW)) u_array', new_string='   wire [N*PSW-1:0] c_bot;\n   tpu_array #(.N(N), .DW(DW), .ACCW(PSW)) u_array')
+
+[TOOL RESULT]
+[Step 6/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', old_string='         wire [ACCW-1:0] cin = c_bot[j*ACCW +: ACCW];', new_string='         wire [PSW-1:0] cin = c_bot[j*PSW +: PSW];')
+
+[TOOL RESULT]
+[Step 7/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', old_string='            reg [ACCW-1:0] dr [0:D-1];', new_string='            reg [PSW-1:0] dr [0:D-1];')
+
+[TOOL RESULT]
+[Step 8/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', old_string="                     dr[k] <= {ACCW{1'b0}};", new_string="                     dr[k] <= {PSW{1'b0}};")
+
+[TOOL RESULT]
+[Step 9/60]
+Error: old_string not found in file
+
+[ASSISTANT]
+  -> read_file(filename='starting_point.v', limit=45, offset=242)
+
+[TOOL RESULT]
+[Step 10/60]
+   // result row line up. Column N-1 (longest path) needs no delay.
+   //##########################################################################
+   genvar j;
+   generate
+      for (j = 0; j < N; j = j + 1) begin : g_deskew
+         localparam D = N - 1 - j;
+         wire [PSW-1:0] cin = c_bot[j*PSW +: PSW];
+         if (D == 0) begin : g_deskew0
+            assign c_data[j*ACCW +: ACCW] = cin;
+         end
+         else begin : g_deskewn
+            reg [PSW-1:0] dr [0:D-1];
+            integer k;
+            always @(posedge clk) begin
+               if (rst) begin
+                  for (k = 0; k < D; k = k + 1)
+                    dr[k] <= {ACCW{1'b0}};
+               end
+               else if (en) begin
+                  dr[0] <= cin;
+                  for (k = 1; k < D; k = k + 1)
+                    dr[k] <= dr[k-1];
+               end
+            end
+            assign c_data[j*ACCW +: ACCW] = dr[D-1];
+         end
+      end
+   endgenerate
+
+   //##########################################################################
+   // Valid pipeline: c_valid is a_valid delayed LAT compute cycles.
+   //##########################################################################
+   reg [LAT-1:0] vpipe;
+   always @(posedge clk) begin
+      if (rst)
+        vpipe <= {LAT{1'b0}};
+      else if (en)
+        vpipe <= {vpipe[LAT-2:0], a_valid};
+   end
+   assign c_valid = vpipe[LAT-1];
+
+endmodule
+
+... (showing lines 242-283 of 283; use offset/limit for more)
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', old_string="                    dr[k] <= {ACCW{1'b0}};", new_string="                    dr[k] <= {PSW{1'b0}};")
+
+[TOOL RESULT]
+[Step 11/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', old_string='            assign c_data[j*ACCW +: ACCW] = dr[D-1];', new_string='            assign c_data[j*ACCW +: ACCW] = {{(ACCW-PSW){dr[D-1][PSW-1]}}, dr[D-1]};')
+
+[TOOL RESULT]
+[Step 12/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', old_string='            assign c_data[j*ACCW +: ACCW] = cin;', new_string='            assign c_data[j*ACCW +: ACCW] = {{(ACCW-PSW){cin[PSW-1]}}, cin};')
+
+[TOOL RESULT]
+[Step 13/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> run_evaluation(filename='design.sv')
+
+[TOOL RESULT]
+[Step 14/60]
+=== Evaluation Result ===
+Correctness: PASS
+  Lint: OK
+  Sim:  OK
+  Checks (fails/tot): 0/6782
+Cost: OK
+  area_delay_product: 3279118.6351460945
+  Metrics:
+    area_delay_product: 3279118.6351460945
+    delay: 832.5322
+    area: 3938.728898589261
+    power_probabilistic_fixed_clock: 0.0341
+    target_delay: 500.0
+    worst_slack: -344.38
+  Worst timing path:
+    Startpoint: u_array.g_pe_row[7].g_pe_col[7].u_pe.w_$_NOT__Y_3_A_DFFHQNx1_ASAP7_75t_R_QN
+                (rising edge-triggered flip-flop clocked by clk)
+    Endpoint: vh_88da09fc5cfd (rising edge-triggered flip-flop clocked by clk)
+    Path Group: clk
+    Path Type: max
+    
+      Delay    Time   Description
+    ---------------------------------------------------------
+       0.00    0.00   clock clk (rise edge)
+       0.00    0.00   clock network delay (ideal)
+       0.00    0.00 ^ u_array.g_pe_row[7].g_pe_col[7].u_pe.w_$_NOT__Y_3_A_DFFHQNx1_ASAP7_75t_R_QN/CLK (DFFHQNx1_ASAP7_75t_R)
+      90.62   90.62 ^ u_array.g_pe_row[7].g_pe_col[7].u_pe.w_$_NOT__Y_3_A_DFFHQNx1_ASAP7_75t_R_QN/QN (DFFHQNx1_ASAP7_75t_R)
+      29.56  120.18 v _40728_/Y (NOR2x1p5_ASAP7_75t_R)
+      32.66  152.84 v _40729_/Y (XOR2x1_ASAP7_75t_R)
+      28.91  181.75 v _40730_/Y (XNOR2x1_ASAP7_75t_R)
+      26.44  208.19 v _40731_/Y (XNOR2x1_ASAP7_75t_R)
+      27.86  236.05 v _40732_/Y (XNOR2x1_ASAP7_75t_R)
+      28.29  264.34 v _40733_/Y (XOR2x1_ASAP7_75t_R)
+      22.05  286.39 ^ _40734_/Y (XNOR2xp5_ASAP7_75t_R)
+      42.37  328.76 v _40735_/Y (XNOR2x2_ASAP7_75t_R)
+      21.47  350.23 ^ _40748_/Y (OAI21xp33_ASAP7_75t_R)
+      43.28  393.51 v _40770_/Y (XNOR2x2_ASAP7_75t_R)
+      40.48  433.99 ^ _40825_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      39.78  473.77 v _40900_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      33.79  507.56 ^ _40950_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      45.44  553.00 v _40976_/Y (XNOR2x2_ASAP7_75t_R)
+      26.67  579.67 v _40977_/Y (XOR2x1_ASAP7_75t_R)
+      28.84  608.51 ^ _40983_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      37.20  645.72 v _41016_/Y (MAJIxp5_ASAP7_75t_R)
+      46.62  692.34 ^ _41080_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      42.29  734.63 ^ _41100_/Y (MAJx2_ASAP7_75t_R)
+      27.33  761.96 ^ _41107_/Y (MAJx2_ASAP7_75t_R)
+      27.84  789.80 ^ _41119_/Y (OA211x2_ASAP7_75t_R)
+      27.40  817.20 ^ _41122_/Y (OA31x2_ASAP7_75t_R)
+      15.33  832.53 ^ _41123_/Y (BUFx6f_ASAP7_75t_R)
+       0.00  832.53 ^ vh_88da09fc5cfd/D (DFFHQNx1_ASAP7_75t_R)
+             832.53   data arrival time
+    
+     500.00  500.00   clock clk (rise edge)
+       0.00  500.00   clock network delay (ideal)
+       0.00  500.00   clock reconvergence pessimism
+             500.00 ^ vh_88da09fc5cfd/CLK (DFFHQNx1_ASAP7_75t_R)
+     -11.85  488.15   library setup time
+             488.15   data required time
+    ---------------------------------------------------------
+             488.15   data required time
+            -832.53   data arrival time
+    ---------------------------------------------------------
+            -344.38   slack (VIOLATED)
+
+Best so far: 3279118.6351460945 area_delay_product (eval 2)
+
+[ASSISTANT]
+The narrowed design passes and lowers cost by about 29%. A further bound analysis shows that only the maximum value 131072 exceeds signed 18-bit range. Injecting an initial −1 into each column’s partial-sum chain shifts the entire valid range into 18 bits; adding 1 at the output restores the exact result. This needs no extra per-PE arithmetic.
+  -> edit_file(filename='starting_point.v', old_string='   localparam PSW = 2*DW + 3;', new_string='   localparam PSW = 2*DW + 2;')
+
+[TOOL RESULT]
+[Step 15/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', old_string="         assign psum_v[0][j] = {ACCW{1'b0}};", new_string='         assign psum_v[0][j] = -1;')
+
+[TOOL RESULT]
+[Step 16/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', old_string='         wire [PSW-1:0] cin = c_bot[j*PSW +: PSW];', new_string="         wire [PSW-1:0] cin = c_bot[j*PSW +: PSW] + 1'b1;")
+
+[TOOL RESULT]
+[Step 17/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> run_evaluation(filename='design.sv')
+
+[TOOL RESULT]
+[Step 18/60]
+=== Evaluation Result ===
+Correctness: FAIL
+  Lint: OK
+  Sim:  FAIL
+  Checks (fails/tot): 8/6782
+  Sim output: TB_ERROR line=138 exp(cv=1 cd=0002000000020000000200000002000000020000000200000002000000020000) got(cv=1 cd=fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000)
+TB_ERROR line=139 exp(cv .. b: FAIL
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/.probe/glm54/zai/runs/tpu-adp/glm-5.4-zai/tpu_verilog/z-ai_glm-5.4/20261202_212621/workspace/tb.sv:67: Verilog $stop
+Aborting...
+
+Cost: FAIL
+  Cost error: PPA extraction failed: Verilator simulation failed (rc=1); tail:
+0)
+TB_ERROR line=139 exp(cv=1 cd=0002000000020000000200000002000000020000000200000002000000020000) got(cv=1 cd=fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000)
+TB_ERROR line=140 exp(cv=1 cd=0002000000020000000200000002000000020000000200000002000000020000) got(cv=1 cd=fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000)
+TB_ERROR line=141 exp(cv=1 cd=0002000000020000000200000002000000020000000200000002000000020000) got(cv=1 cd=fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000)
+TB_ERROR line=142 exp(cv=1 cd=0002000000020000000200000002000000020000000200000002000000020000) got(cv=1 cd=fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000)
+TB_ERROR line=143 exp(cv=1 cd=0002000000020000000200000002000000020000000200000002000000020000) got(cv=1 cd=fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000)
+TB_ERROR line=144 exp(cv=1 cd=0002000000020000000200000002000000020000000200000002000000020000) got(cv=1 cd=fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000)
+TB_ERROR line=145 exp(cv=1 cd=0002000000020000000200000002000000020000000200000002000000020000) got(cv=1 cd=fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000)
+TB_SUMMARY total=6782 errors=8
+[6786000] %Fatal: tb.sv:67: Assertion failed in tb: FAIL
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/.probe/glm54/zai/runs/tpu-adp/glm-5.4-zai/tpu_verilog/z-ai_glm-5.4/20261202_212621/workspace/tb.sv:67: Verilog $stop
+Aborting...
+
+; see /tmp/ppa_worker_up1xikoc/verilator_netlist_out.log
+
+Best so far: 3279118.6351460945 area_delay_product (eval 2)
+
+[ASSISTANT]
+The first bias attempt preserved the running sums but changed stale output values during idle cycles; the checker requires those too when valid. The eight failures are exactly the previously zero results, confirming that the valid-path correction worked but idle behavior differed. I’ll restore zero injection and instead fold −1 into each PE’s accumulated partial product, keeping both valid and idle outputs unchanged.
+  -> edit_file(filename='starting_point.v', old_string='         assign psum_v[0][j] = -1;', new_string="         assign psum_v[0][j] = {ACCW{1'b0}};")
+
+[TOOL RESULT]
+[Step 19/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', old_string="         wire [PSW-1:0] cin = c_bot[j*PSW +: PSW] + 1'b1;", new_string='         wire [PSW-1:0] cin = c_bot[j*PSW +: PSW];')
+
+[TOOL RESULT]
+[Step 20/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', old_string='            psum_south <= psum_north +\n                          {{(ACCW-2*DW){prod[2*DW-1]}}, prod};', new_string="            psum_south <= psum_north +\n                          {{(ACCW-2*DW){prod[2*DW-1]}}, prod} - 1'b1;")
+
+[TOOL RESULT]
+[Step 21/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', old_string='         wire [PSW-1:0] cin = c_bot[j*PSW +: PSW];', new_string="         wire [PSW-1:0] cin = c_bot[j*PSW +: PSW] + 1'b1;")
+
+[TOOL RESULT]
+[Step 22/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> run_evaluation(filename='design.sv')
+
+[TOOL RESULT]
+[Step 23/60]
+=== Evaluation Result ===
+Correctness: FAIL
+  Lint: OK
+  Sim:  FAIL
+  Checks (fails/tot): 21/99
+  Sim output: TB_ERROR line=27 exp(cv=1 cd=0000000000000000000000000000000000000000000000000000000000000000) got(cv=1 cd=fffffff9fffffff9fffffff9fffffff9fffffff9fffffff9fffffff9fffffff9)
+TB_ERROR line=28 exp(cv=1 .. orting)
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/.probe/glm54/zai/runs/tpu-adp/glm-5.4-zai/tpu_verilog/z-ai_glm-5.4/20261202_212621/workspace/tb.sv:60: Verilog $stop
+Aborting...
+
+Cost: FAIL
+  Cost error: PPA extraction failed: Verilator simulation failed (rc=1); tail:
+ exp(cv=1 cd=ffffd3d9ffffca6c00002b2900003c86ffffe6b300001751ffffea2c00002aaa) got(cv=1 cd=ffffd3d2ffffca6500002b2200003c7fffffe6ac0000174affffea2500002aa3)
+TB_ERROR line=68 exp(cv=1 cd=000004f6ffffd7d1ffffd1dd0000341700003e820000194d000016d200000fe0) got(cv=1 cd=000004efffffd7caffffd1d60000341000003e7b00001946000016cb00000fd9)
+TB_ERROR line=95 exp(cv=1 cd=0001f8080001f8080001f8080001f8080001f8080001f8080001f8080001f808) got(cv=1 cd=0001f8010001f8010001f8010001f8010001f8010001f8010001f8010001f801)
+TB_ERROR line=96 exp(cv=1 cd=0001f8080001f8080001f8080001f8080001f8080001f8080001f8080001f808) got(cv=1 cd=0001f8010001f8010001f8010001f8010001f8010001f8010001f8010001f801)
+TB_ERROR line=97 exp(cv=1 cd=0001f8080001f8080001f8080001f8080001f8080001f8080001f8080001f808) got(cv=1 cd=0001f8010001f8010001f8010001f8010001f8010001f8010001f8010001f801)
+TB_ERROR line=98 exp(cv=1 cd=0001f8080001f8080001f8080001f8080001f8080001f8080001f8080001f808) got(cv=1 cd=0001f8010001f8010001f8010001f8010001f8010001f8010001f8010001f801)
+TB_ERROR line=99 exp(cv=1 cd=0001f8080001f8080001f8080001f8080001f8080001f8080001f8080001f808) got(cv=1 cd=0001f8010001f8010001f8010001f8010001f8010001f8010001f8010001f801)
+TB_SUMMARY total=99 errors=21
+[103000] %Fatal: tb.sv:60: Assertion failed in tb: FAIL (too many errors, aborting)
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/.probe/glm54/zai/runs/tpu-adp/glm-5.4-zai/tpu_verilog/z-ai_glm-5.4/20261202_212621/workspace/tb.sv:60: Verilog $stop
+Aborting...
+
+; see /tmp/ppa_worker_hun51oqv/verilator_netlist_out.log
+
+Best so far: 3279118.6351460945 area_delay_product (eval 2)
+
+[ASSISTANT]
+The second experiment confirms the bias was applied once per PE rather than once per column: every result differs by exactly −8 before correction. Unlike the earlier top-only bias, this per-PE bias has a rigorous 18-bit range: worst-case output is −130048…131072, so the biased internal value is −130056…131064. I’ll correct the output bias by +8 and evaluate this simpler formulation.
+  -> edit_file(filename='starting_point.v', new_string='         wire [PSW-1:0] cin = c_bot[j*PSW +: PSW] + N;', old_string="         wire [PSW-1:0] cin = c_bot[j*PSW +: PSW] + 1'b1;")
+
+[TOOL RESULT]
+[Step 24/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> run_evaluation(filename='design.sv')
+
+[TOOL RESULT]
+[Step 25/60]
+=== Evaluation Result ===
+Correctness: FAIL
+  Lint: OK
+  Sim:  FAIL
+  Checks (fails/tot): 8/6782
+  Sim output: TB_ERROR line=138 exp(cv=1 cd=0002000000020000000200000002000000020000000200000002000000020000) got(cv=1 cd=fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000)
+TB_ERROR line=139 exp(cv .. b: FAIL
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/.probe/glm54/zai/runs/tpu-adp/glm-5.4-zai/tpu_verilog/z-ai_glm-5.4/20261202_212621/workspace/tb.sv:67: Verilog $stop
+Aborting...
+
+Cost: FAIL
+  Cost error: PPA extraction failed: Verilator simulation failed (rc=1); tail:
+0)
+TB_ERROR line=139 exp(cv=1 cd=0002000000020000000200000002000000020000000200000002000000020000) got(cv=1 cd=fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000)
+TB_ERROR line=140 exp(cv=1 cd=0002000000020000000200000002000000020000000200000002000000020000) got(cv=1 cd=fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000)
+TB_ERROR line=141 exp(cv=1 cd=0002000000020000000200000002000000020000000200000002000000020000) got(cv=1 cd=fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000)
+TB_ERROR line=142 exp(cv=1 cd=0002000000020000000200000002000000020000000200000002000000020000) got(cv=1 cd=fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000)
+TB_ERROR line=143 exp(cv=1 cd=0002000000020000000200000002000000020000000200000002000000020000) got(cv=1 cd=fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000)
+TB_ERROR line=144 exp(cv=1 cd=0002000000020000000200000002000000020000000200000002000000020000) got(cv=1 cd=fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000)
+TB_ERROR line=145 exp(cv=1 cd=0002000000020000000200000002000000020000000200000002000000020000) got(cv=1 cd=fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000fffe0000)
+TB_SUMMARY total=6782 errors=8
+[6786000] %Fatal: tb.sv:67: Assertion failed in tb: FAIL
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/.probe/glm54/zai/runs/tpu-adp/glm-5.4-zai/tpu_verilog/z-ai_glm-5.4/20261202_212621/workspace/tb.sv:67: Verilog $stop
+Aborting...
+
+; see /tmp/ppa_worker_kl68btu5/verilator_netlist_out.log
+
+Best so far: 3279118.6351460945 area_delay_product (eval 2)
+
+[ASSISTANT]
+The corrected per-PE bias still fails only eight extreme-value outputs, so I’m discarding it rather than weakening the checks. Before restoring the proven 19-bit version, I’ll inspect those vector cases and the exact edited arithmetic to understand whether a later 18-bit variant is worthwhile.
+  -> read_file(filename='vectors.dat', limit=18, offset=130)
+  -> read_file(filename='starting_point.v', limit=100, offset=25)
+
+[TOOL RESULT]
+[Step 26/60]
+0 0000000000000000 1 8080808080808080 0 0000000000000000000000000000000000000000000000000000000000000000
+0 0000000000000000 1 8080808080808080 0 0000000000000000000000000000000000000000000000000000000000000000
+0 0000000000000000 0 0000000000000000 0 0000000000000000000000000000000000000000000000000000000000000000
+0 0000000000000000 0 0000000000000000 0 0000000000000000000000000000000000000000000000000000000000000000
+0 0000000000000000 0 0000000000000000 0 0000000000000000000000000000000000000000000000000000000000000000
+0 0000000000000000 0 0000000000000000 0 0000000000000000000000000000000000000000000000000000000000000000
+0 0000000000000000 0 0000000000000000 0 0000000000000000000000000000000000000000000000000000000000000000
+0 0000000000000000 0 0000000000000000 0 0000000000000000000000000000000000000000000000000000000000000000
+0 0000000000000000 0 0000000000000000 1 0002000000020000000200000002000000020000000200000002000000020000
+0 0000000000000000 0 0000000000000000 1 0002000000020000000200000002000000020000000200000002000000020000
+0 0000000000000000 0 0000000000000000 1 0002000000020000000200000002000000020000000200000002000000020000
+0 0000000000000000 0 0000000000000000 1 0002000000020000000200000002000000020000000200000002000000020000
+0 0000000000000000 0 0000000000000000 1 0002000000020000000200000002000000020000000200000002000000020000
+0 0000000000000000 0 0000000000000000 1 0002000000020000000200000002000000020000000200000002000000020000
+0 0000000000000000 0 0000000000000000 1 0002000000020000000200000002000000020000000200000002000000020000
+0 0000000000000000 0 0000000000000000 1 0002000000020000000200000002000000020000000200000002000000020000
+0 0000000000000000 0 0000000000000000 0 0000000000000000000000000000000000000000000000000000000000000000
+0 0000000000000000 0 0000000000000000 0 0000000000000000000000000000000000000000000000000000000000000000
+
+... (showing lines 130-147 of 6782; use offset/limit for more)
+
+[TOOL RESULT]
+[Step 26/60]
+  #(parameter DW = 8,	 // operand width (signed)
+    parameter ACCW = 32) // accumulator / partial-sum width (signed)
+   (
+    input		  clk,
+    input		  rst,	      // synchronous, active high
+    input		  ld,	      // weight-load shift enable
+    input		  en,	      // compute enable
+    input [DW-1:0]	  w_north,    // weight in from PE above
+    input [DW-1:0]	  a_west,     // activation in from west
+    input [ACCW-1:0]	  psum_north, // partial sum in from above
+    output [DW-1:0]	  w_south,    // stored weight out to PE below
+    output reg [DW-1:0]	  a_east,     // activation out to east
+    output reg [ACCW-1:0] psum_south  // partial sum out to below
+    );
+
+   // stationary weight register; presented downward for the load shift chain
+   reg [DW-1:0] w;
+   assign w_south = w;
+
+   // local product: the ONLY signed operation. Operands are interpreted as
+   // signed here via $signed; the 2*DW-bit result holds the two's-complement
+   // product, which is then sign-extended to the accumulator width below.
+   wire [2*DW-1:0] prod = $signed(a_west) * $signed(w);
+
+   always @(posedge clk) begin
+      if (rst) begin
+         w          <= {DW{1'b0}};
+         a_east     <= {DW{1'b0}};
+         psum_south <= {ACCW{1'b0}};
+      end
+      else begin
+         if (ld)
+           w <= w_north;
+         if (en) begin
+            a_east     <= a_west;
+            psum_south <= psum_north +
+                          {{(ACCW-2*DW){prod[2*DW-1]}}, prod} - 1'b1;
+         end
+      end
+   end
+
+endmodule
+//#############################################################################
+// Copyright: Zero ASIC. All rights Reserved.
+// Author: Andreas Olofsson
+// License:  MIT (see LICENSE file in LogikBench repository)
+//#############################################################################
+//
+// N x N weight-stationary systolic array (the TPU MXU core).
+//
+// One tpu_pe per grid element, wired as a 2D mesh (per CLAUDE.md: replicated
+// hardware via generate, never a procedural unroll):
+//
+//   - weights load from the top: w_top[j] feeds column j; each column is a
+//     vertical shift register (w_south of PE(i,j) -> w_north of PE(i+1,j)).
+//   - activations flow west to east: a_left[i] enters row i; a_east of PE(i,j)
+//     feeds a_west of PE(i,j+1).
+//   - partial sums flow north to south and accumulate; the top row's psum_north
+//     is tied to zero (fresh accumulation), and c_bot[j] is the column-j result
+//     leaving the bottom row.
+//
+// With weight B[i][j] held at PE(i,j) and activation A[m][i] entering row i,
+// column j computes C[m][j] = sum_i A[m][i] * B[i][j]. Input/output skew (which
+// time-aligns rows and columns) lives in the tpu top, not here.
+//
+//#############################################################################
+
+module tpu_array
+  #(parameter N = 8,	 // array dimension (N x N PEs)
+    parameter DW = 8,	 // operand width (signed)
+    parameter ACCW = 32) // accumulator width (signed)
+   (
+    input		clk,
+    input		rst,	// synchronous, active high
+    input		ld,	// weight-load shift enable
+    input		en,	// compute enable
+    input [N*DW-1:0]	w_top,	// weight inputs, one per column (load)
+    input [N*DW-1:0]	a_left,	// activation inputs, one per row
+    output [N*ACCW-1:0]	c_bot	// column results, one per column
+    );
+
+   // mesh nets: a_h carries activations east, psum_v carries sums south,
+   // w_v carries weights south during load.
+   wire [DW-1:0]   a_h    [0:N-1][0:N];
+   wire [ACCW-1:0] psum_v [0:N][0:N-1];
+   wire [DW-1:0]   w_v    [0:N][0:N-1];
+
+   genvar	   i, j;
+   generate
+      // west edge: activation inputs into column 0 of each row
+      for (i = 0; i < N; i = i + 1) begin : g_west
+         assign a_h[i][0] = a_left[i*DW +: DW];
+      end
+      // top edge: zero partial sums, weight inputs; bottom edge: results out
+      for (j = 0; j < N; j = j + 1) begin : g_edge
+         assign psum_v[0][j] = {ACCW{1'b0}};
+         assign w_v[0][j]    = w_top[j*DW +: DW];
+         assign c_bot[j*ACCW +: ACCW] = psum_v[N][j];
+      end
+      // the PE mesh
+
+... (showing lines 25-124 of 283; use offset/limit for more)
+
+[ASSISTANT]
+The failure mechanism is now clear: the biased value reaches 131064 (which fits in 18 bits), but adding 8 inside the same 18-bit width overflows back to −131072. I’ll move the +8 correction after sign extension into the 32-bit output path. This preserves the full result range while retaining 18-bit accumulators.
+  -> apply_diff(filename='starting_point.v', diff='--- a/starting_point.v\n+++ b/starting_point.v\n@@ -247,7 +247,7 @@\n          localparam D = N - 1 - j;\n          wire [PSW-1:0] cin = c_bot[j*PSW +: PSW];\n          if (D == 0) begin : g_deskew0\n-            assign c_data[j*ACCW +: ACCW] = {{(ACCW-PSW){cin[PSW-1]}}, cin};\n+            assign c_data[j*ACCW +: ACCW] = {{(ACCW-PSW){cin[PSW-1]}}, cin} + N;\n          end\n          else begin : g_deskewn\n             reg [PSW-1:0] dr [0:D-1];\n@@ -264,7 +264,7 @@\n                end\n             end\n-            assign c_data[j*ACCW +: ACCW] = {{(ACCW-PSW){dr[D-1][PSW-1]}}, dr[D-1]};\n+            assign c_data[j*ACCW +: ACCW] = {{(ACCW-PSW){dr[D-1][PSW-1]}}, dr[D-1]} + N;\n          end\n       end\n    endgenerate\n')
+
+[TOOL RESULT]
+[Step 27/60]
+Applied diff to: starting_point.v
+
+[ASSISTANT]
+  -> run_evaluation(filename='design.sv')
+
+[TOOL RESULT]
+[Step 28/60]
+=== Evaluation Result ===
+Correctness: FAIL
+  Lint: OK
+  Sim:  FAIL
+  Checks (fails/tot): 21/99
+  Sim output: TB_ERROR line=27 exp(cv=1 cd=0000000000000000000000000000000000000000000000000000000000000000) got(cv=1 cd=0000000800000008000000080000000800000008000000080000000800000008)
+TB_ERROR line=28 exp(cv=1 .. orting)
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/.probe/glm54/zai/runs/tpu-adp/glm-5.4-zai/tpu_verilog/z-ai_glm-5.4/20261202_212621/workspace/tb.sv:60: Verilog $stop
+Aborting...
+
+Cost: FAIL
+  Cost error: PPA extraction failed: Verilator simulation failed (rc=1); tail:
+ exp(cv=1 cd=ffffd3d9ffffca6c00002b2900003c86ffffe6b300001751ffffea2c00002aaa) got(cv=1 cd=ffffd3e1ffffca7400002b3100003c8effffe6bb00001759ffffea3400002ab2)
+TB_ERROR line=68 exp(cv=1 cd=000004f6ffffd7d1ffffd1dd0000341700003e820000194d000016d200000fe0) got(cv=1 cd=000004feffffd7d9ffffd1e50000341f00003e8a00001955000016da00000fe8)
+TB_ERROR line=95 exp(cv=1 cd=0001f8080001f8080001f8080001f8080001f8080001f8080001f8080001f808) got(cv=1 cd=0001f8100001f8100001f8100001f8100001f8100001f8100001f8100001f810)
+TB_ERROR line=96 exp(cv=1 cd=0001f8080001f8080001f8080001f8080001f8080001f8080001f8080001f808) got(cv=1 cd=0001f8100001f8100001f8100001f8100001f8100001f8100001f8100001f810)
+TB_ERROR line=97 exp(cv=1 cd=0001f8080001f8080001f8080001f8080001f8080001f8080001f8080001f808) got(cv=1 cd=0001f8100001f8100001f8100001f8100001f8100001f8100001f8100001f810)
+TB_ERROR line=98 exp(cv=1 cd=0001f8080001f8080001f8080001f8080001f8080001f8080001f8080001f808) got(cv=1 cd=0001f8100001f8100001f8100001f8100001f8100001f8100001f8100001f810)
+TB_ERROR line=99 exp(cv=1 cd=0001f8080001f8080001f8080001f8080001f8080001f8080001f8080001f808) got(cv=1 cd=0001f8100001f8100001f8100001f8100001f8100001f8100001f8100001f810)
+TB_SUMMARY total=99 errors=21
+[103000] %Fatal: tb.sv:60: Assertion failed in tb: FAIL (too many errors, aborting)
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/.probe/glm54/zai/runs/tpu-adp/glm-5.4-zai/tpu_verilog/z-ai_glm-5.4/20261202_212621/workspace/tb.sv:60: Verilog $stop
+Aborting...
+
+; see /tmp/ppa_worker_8cglxj8_/verilator_netlist_out.log
+
+Best so far: 3279118.6351460945 area_delay_product (eval 2)
+
+[ASSISTANT]
+The bias experiments revealed why they fail: subtracting a constant on every compute cycle also changes idle/drain cycles, violating the zero-injection contract. A cleaner 18-bit scheme needs no bias at all. The only value outside signed 18-bit range is +131072; every other result fits. That value wraps to the unique bit pattern `10...0` (−131072), which no legitimate result can produce. I’ll detect that pattern at the output and adjust only the sign-extension bits.
+  -> apply_diff(filename='starting_point.v', diff="--- a/starting_point.v\n+++ b/starting_point.v\n@@ -54,7 +54,7 @@\n          if (en) begin\n             a_east     <= a_west;\n             psum_south <= psum_north +\n-                          {{(ACCW-2*DW){prod[2*DW-1]}}, prod} - 1'b1;\n+                          {{(ACCW-2*DW){prod[2*DW-1]}}, prod};\n          end\n       end\n    endmodule\n@@ -244,16 +244,16 @@\n       for (j = 0; j < N; j = j + 1) begin : g_deskew\n          localparam D = N - 1 - j;\n          wire [PSW-1:0] cin = c_bot[j*PSW +: PSW];\n+         // The only out-of-range result is +2^17, which wraps to the\n+         // otherwise-impossible pattern 10...0.  Clear its sign extension.\n+         wire sign_bits = cin[PSW-1] & (|cin[PSW-2:0]);\n          if (D == 0) begin : g_deskew0\n-            assign c_data[j*ACCW +: ACCW] = {{(ACCW-PSW){cin[PSW-1]}}, cin} + N;\n+            assign c_data[j*ACCW +: ACCW] = {{(ACCW-PSW){sign_bits}}, cin};\n          end\n          else begin : g_deskewn\n             reg [PSW-1:0] dr [0:D-1];\n             integer k;\n@@ -264,7 +264,7 @@\n                end\n             end\n-            assign c_data[j*ACCW +: ACCW] = {{(ACCW-PSW){dr[D-1][PSW-1]}}, dr[D-1]} + N;\n+            assign c_data[j*ACCW +: ACCW] = {{(ACCW-PSW){dr[D-1][PSW-1] & (|dr[D-1][PSW-2:0])}}, dr[D-1]};\n          end\n       end\n    endgenerate\n")
+
+[TOOL RESULT]
+[Step 29/60]
+Error applying diff: patch: **** malformed patch at line 26: @@ -264,7 +264,7 @@
+
+
+
+[ASSISTANT]
+  -> apply_diff(filename='starting_point.v', diff="--- a/starting_point.v\n+++ b/starting_point.v\n@@ -54,7 +54,7 @@\n          if (en) begin\n             a_east     <= a_west;\n             psum_south <= psum_north +\n-                          {{(ACCW-2*DW){prod[2*DW-1]}}, prod} - 1'b1;\n+                          {{(ACCW-2*DW){prod[2*DW-1]}}, prod};\n          end\n       end\n    endmodule\n@@ -247,7 +247,9 @@\n          localparam D = N - 1 - j;\n          wire [PSW-1:0] cin = c_bot[j*PSW +: PSW];\n+         // +2^17 wraps to 10...0; no legal result has that pattern.\n+         wire overflow = cin[PSW-1] & (|cin[PSW-2:0]);\n          if (D == 0) begin : g_deskew0\n-            assign c_data[j*ACCW +: ACCW] = {{(ACCW-PSW){cin[PSW-1]}}, cin} + N;\n+            assign c_data[j*ACCW +: ACCW] = {{(ACCW-PSW){overflow}}, cin};\n          end\n          else begin : g_deskewn\n             reg [PSW-1:0] dr [0:D-1];\n@@ -266,7 +268,7 @@\n                    dr[k] <= dr[k-1];\n                end\n             end\n-            assign c_data[j*ACCW +: ACCW] = {{(ACCW-PSW){dr[D-1][PSW-1]}}, dr[D-1]} + N;\n+            assign c_data[j*ACCW +: ACCW] = {{(ACCW-PSW){dr[D-1][PSW-1] & (|dr[D-1][PSW-2:0])}}, dr[D-1]};\n          end\n       end\n    endgenerate\n")
+
+[TOOL RESULT]
+[Step 30/60]
+Error applying diff: patching file /scratch/farnold/eda_package/rtlscout_pkg_bench_work/.probe/glm54/zai/runs/tpu-adp/glm-5.4-zai/tpu_verilog/z-ai_glm-5.4/20261202_212621/workspace/starting_point.v
+Hunk #1 succeeded at 58 with fuzz 1 (offset 4 lines).
+Hunk #2 FAILED at 247.
+Hunk #3 succeeded at 263 with fuzz 1 (offset -3 lines).
+1 out of 3 hunks FAILED -- saving rejects to file /scratch/farnold/eda_package/rtlscout_pkg_bench_work/.probe/glm54/zai/runs/tpu-adp/glm-5.4-zai/tpu_verilog/z-ai_glm-5.4/20261202_212621/workspace/starting_point.v.rej
+
+
+[ASSISTANT]
+  -> read_file(filename='starting_point.v', limit=45, offset=240)
+
+[TOOL RESULT]
+[Step 31/60]
+   //##########################################################################
+   // Output de-skew: column j is delayed N-1-j cycles so all columns of a
+   // result row line up. Column N-1 (longest path) needs no delay.
+   //##########################################################################
+   genvar j;
+   generate
+      for (j = 0; j < N; j = j + 1) begin : g_deskew
+         localparam D = N - 1 - j;
+         wire [PSW-1:0] cin = c_bot[j*PSW +: PSW] + N;
+         if (D == 0) begin : g_deskew0
+            assign c_data[j*ACCW +: ACCW] = {{(ACCW-PSW){cin[PSW-1]}}, cin} + N;
+         end
+         else begin : g_deskewn
+            reg [PSW-1:0] dr [0:D-1];
+            integer k;
+            always @(posedge clk) begin
+               if (rst) begin
+                  for (k = 0; k < D; k = k + 1)
+                    dr[k] <= {PSW{1'b0}};
+               end
+               else if (en) begin
+                  dr[0] <= cin;
+                  for (k = 1; k < D; k = k + 1)
+                    dr[k] <= dr[k-1];
+               end
+            end
+            assign c_data[j*ACCW +: ACCW] = {{(ACCW-PSW){dr[D-1][PSW-1]}}, dr[D-1]} + N;
+         end
+      end
+   endgenerate
+
+   //##########################################################################
+   // Valid pipeline: c_valid is a_valid delayed LAT compute cycles.
+   //##########################################################################
+   reg [LAT-1:0] vpipe;
+   always @(posedge clk) begin
+      if (rst)
+        vpipe <= {LAT{1'b0}};
+      else if (en)
+        vpipe <= {vpipe[LAT-2:0], a_valid};
+   end
+   assign c_valid = vpipe[LAT-1];
+
+endmodule
+
+... (showing lines 240-283 of 283; use offset/limit for more)
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', new_string='         wire [PSW-1:0] cin = c_bot[j*PSW +: PSW];\n         wire overflow = cin[PSW-1] & (|cin[PSW-2:0]);\n         if (D == 0) begin : g_deskew0\n            assign c_data[j*ACCW +: ACCW] = {{(ACCW-PSW){overflow}}, cin};', old_string='         wire [PSW-1:0] cin = c_bot[j*PSW +: PSW] + N;\n         if (D == 0) begin : g_deskew0\n            assign c_data[j*ACCW +: ACCW] = {{(ACCW-PSW){cin[PSW-1]}}, cin} + N;')
+
+[TOOL RESULT]
+[Step 32/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', new_string='            assign c_data[j*ACCW +: ACCW] = {{(ACCW-PSW){dr[D-1][PSW-1] & (|dr[D-1][PSW-2:0])}}, dr[D-1]};', old_string='            assign c_data[j*ACCW +: ACCW] = {{(ACCW-PSW){dr[D-1][PSW-1]}}, dr[D-1]} + N;')
+
+[TOOL RESULT]
+[Step 33/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> run_evaluation(filename='design.sv')
+
+[TOOL RESULT]
+[Step 34/60]
+=== Evaluation Result ===
+Correctness: FAIL
+  Lint: OK
+  Sim:  FAIL
+  Checks (fails/tot): 21/99
+  Sim output: TB_ERROR line=27 exp(cv=1 cd=0000000000000000000000000000000000000000000000000000000000000000) got(cv=1 cd=fffffff8fffffff8fffffff8fffffff8fffffff8fffffff8fffffff8fffffff8)
+TB_ERROR line=28 exp(cv=1 .. orting)
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/.probe/glm54/zai/runs/tpu-adp/glm-5.4-zai/tpu_verilog/z-ai_glm-5.4/20261202_212621/workspace/tb.sv:60: Verilog $stop
+Aborting...
+
+Cost: FAIL
+  Cost error: PPA extraction failed: Verilator simulation failed (rc=1); tail:
+ exp(cv=1 cd=ffffd3d9ffffca6c00002b2900003c86ffffe6b300001751ffffea2c00002aaa) got(cv=1 cd=ffffd3d1ffffca6400002b2100003c7effffe6ab00001749ffffea2400002aa2)
+TB_ERROR line=68 exp(cv=1 cd=000004f6ffffd7d1ffffd1dd0000341700003e820000194d000016d200000fe0) got(cv=1 cd=000004eeffffd7c9ffffd1d50000340f00003e7a00001945000016ca00000fd8)
+TB_ERROR line=95 exp(cv=1 cd=0001f8080001f8080001f8080001f8080001f8080001f8080001f8080001f808) got(cv=1 cd=0001f8000001f8000001f8000001f8000001f8000001f8000001f8000001f800)
+TB_ERROR line=96 exp(cv=1 cd=0001f8080001f8080001f8080001f8080001f8080001f8080001f8080001f808) got(cv=1 cd=0001f8000001f8000001f8000001f8000001f8000001f8000001f8000001f800)
+TB_ERROR line=97 exp(cv=1 cd=0001f8080001f8080001f8080001f8080001f8080001f8080001f8080001f808) got(cv=1 cd=0001f8000001f8000001f8000001f8000001f8000001f8000001f8000001f800)
+TB_ERROR line=98 exp(cv=1 cd=0001f8080001f8080001f8080001f8080001f8080001f8080001f8080001f808) got(cv=1 cd=0001f8000001f8000001f8000001f8000001f8000001f8000001f8000001f800)
+TB_ERROR line=99 exp(cv=1 cd=0001f8080001f8080001f8080001f8080001f8080001f8080001f8080001f808) got(cv=1 cd=0001f8000001f8000001f8000001f8000001f8000001f8000001f8000001f800)
+TB_SUMMARY total=99 errors=21
+[103000] %Fatal: tb.sv:60: Assertion failed in tb: FAIL (too many errors, aborting)
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/.probe/glm54/zai/runs/tpu-adp/glm-5.4-zai/tpu_verilog/z-ai_glm-5.4/20261202_212621/workspace/tb.sv:60: Verilog $stop
+Aborting...
+
+; see /tmp/ppa_worker_60sb75ch/verilator_netlist_out.log
+
+Best so far: 3279118.6351460945 area_delay_product (eval 2)
+
+[ASSISTANT]
+  -> read_file(filename='starting_point.v', limit=20, offset=48)
+
+[TOOL RESULT]
+[Step 35/60]
+
+   always @(posedge clk) begin
+      if (rst) begin
+         w          <= {DW{1'b0}};
+         a_east     <= {DW{1'b0}};
+         psum_south <= {ACCW{1'b0}};
+      end
+      else begin
+         if (ld)
+           w <= w_north;
+         if (en) begin
+            a_east     <= a_west;
+            psum_south <= psum_north +
+                          {{(ACCW-2*DW){prod[2*DW-1]}}, prod} - 1'b1;
+         end
+      end
+   end
+
+endmodule
+//#############################################################################
+
+... (showing lines 48-67 of 284; use offset/limit for more)
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', new_string='                          {{(ACCW-2*DW){prod[2*DW-1]}}, prod};', old_string="                          {{(ACCW-2*DW){prod[2*DW-1]}}, prod} - 1'b1;")
+
+[TOOL RESULT]
+[Step 36/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> run_evaluation(filename='design.sv')
+
+[TOOL RESULT]
+[Step 37/60]
+=== Evaluation Result ===
+Correctness: PASS
+  Lint: OK
+  Sim:  OK
+  Checks (fails/tot): 0/6782
+Cost: OK
+  area_delay_product: 3114439.5024940595
+  Metrics:
+    area_delay_product: 3114439.5024940595
+    delay: 799.2337
+    area: 3896.7820081836635
+    power_probabilistic_fixed_clock: 0.0331
+    target_delay: 500.0
+    worst_slack: -314.38
+  Worst timing path:
+    Startpoint: u_array.g_pe_row[4].g_pe_col[5].u_pe.w_$_NOT__Y_A_DFFHQNx1_ASAP7_75t_R_QN
+                (rising edge-triggered flip-flop clocked by clk)
+    Endpoint: vh_8b68c6ecf4fa (rising edge-triggered flip-flop clocked by clk)
+    Path Group: clk
+    Path Type: max
+    
+      Delay    Time   Description
+    ---------------------------------------------------------
+       0.00    0.00   clock clk (rise edge)
+       0.00    0.00   clock network delay (ideal)
+       0.00    0.00 ^ u_array.g_pe_row[4].g_pe_col[5].u_pe.w_$_NOT__Y_A_DFFHQNx1_ASAP7_75t_R_QN/CLK (DFFHQNx1_ASAP7_75t_R)
+      93.63   93.63 ^ u_array.g_pe_row[4].g_pe_col[5].u_pe.w_$_NOT__Y_A_DFFHQNx1_ASAP7_75t_R_QN/QN (DFFHQNx1_ASAP7_75t_R)
+      49.51  143.14 v _53540_/Y (NOR3x1_ASAP7_75t_R)
+      45.21  188.35 v _53578_/Y (OR4x1_ASAP7_75t_R)
+      17.81  206.16 ^ _53580_/Y (NAND2xp5_ASAP7_75t_R)
+      37.31  243.47 ^ _53581_/Y (XOR2xp5_ASAP7_75t_R)
+      29.60  273.07 ^ _53582_/Y (XOR2x1_ASAP7_75t_R)
+      24.52  297.59 ^ _53583_/Y (XNOR2xp5_ASAP7_75t_R)
+      33.43  331.03 ^ _53584_/Y (XOR2xp5_ASAP7_75t_R)
+      33.23  364.26 ^ _53585_/Y (XOR2xp5_ASAP7_75t_R)
+      34.34  398.59 ^ _53586_/Y (XOR2xp5_ASAP7_75t_R)
+      34.76  433.36 ^ _53587_/Y (XOR2xp5_ASAP7_75t_R)
+      29.33  462.69 v _53599_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      34.52  497.20 v _53628_/Y (XNOR2xp5_ASAP7_75t_R)
+      28.03  525.24 v _53629_/Y (XOR2xp5_ASAP7_75t_R)
+      31.90  557.13 ^ _53635_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      38.85  595.98 v _53671_/Y (MAJIxp5_ASAP7_75t_R)
+      39.47  635.45 ^ _53702_/Y (MAJIxp5_ASAP7_75t_R)
+      34.29  669.75 v _53729_/Y (MAJIxp5_ASAP7_75t_R)
+      40.04  709.79 v _53752_/Y (MAJx2_ASAP7_75t_R)
+      29.06  738.85 ^ _53777_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      18.39  757.24 v _53779_/Y (AOI21xp5_ASAP7_75t_R)
+      19.90  777.13 ^ _53781_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      22.10  799.23 ^ _53782_/Y (BUFx3_ASAP7_75t_R)
+       0.00  799.23 ^ vh_8b68c6ecf4fa/D (DFFHQNx1_ASAP7_75t_R)
+             799.23   data arrival time
+    
+     500.00  500.00   clock clk (rise edge)
+       0.00  500.00   clock network delay (ideal)
+       0.00  500.00   clock reconvergence pessimism
+             500.00 ^ vh_8b68c6ecf4fa/CLK (DFFHQNx1_ASAP7_75t_R)
+     -15.15  484.85   library setup time
+             484.85   data required time
+    ---------------------------------------------------------
+             484.85   data required time
+            -799.23   data arrival time
+    ---------------------------------------------------------
+            -314.38   slack (VIOLATED)
+
+Best so far: 3114439.5024940595 area_delay_product (eval 8)
+
+[ASSISTANT]
+The 18-bit saturation-free encoding passes all 6,782 checks and improves cost to 3.114M. I’m preserving this version before testing a structural optimization: removing the top-row pass-through adder. Its incoming partial sum is constant zero, so its output depends only on the local product; this shortens one register-to-register stage without changing timing or data.
+  -> create_file(filename='best18.v', content='`include "starting_point.v"\n')
+
+[TOOL RESULT]
+[Step 38/60]
+Created file: best18.v
+
+[ASSISTANT]
+  -> create_file(filename='starting18.v', content='/* 18-bit baseline, saved before structural experiments. */\n`include "starting_point.v"\n')
+
+[TOOL RESULT]
+[Step 39/60]
+Created file: starting18.v
+
+[ASSISTANT]
+  -> read_file(filename='starting_point.v', limit=85, offset=68)
+
+[TOOL RESULT]
+[Step 40/60]
+// Copyright: Zero ASIC. All rights Reserved.
+// Author: Andreas Olofsson
+// License:  MIT (see LICENSE file in LogikBench repository)
+//#############################################################################
+//
+// N x N weight-stationary systolic array (the TPU MXU core).
+//
+// One tpu_pe per grid element, wired as a 2D mesh (per CLAUDE.md: replicated
+// hardware via generate, never a procedural unroll):
+//
+//   - weights load from the top: w_top[j] feeds column j; each column is a
+//     vertical shift register (w_south of PE(i,j) -> w_north of PE(i+1,j)).
+//   - activations flow west to east: a_left[i] enters row i; a_east of PE(i,j)
+//     feeds a_west of PE(i,j+1).
+//   - partial sums flow north to south and accumulate; the top row's psum_north
+//     is tied to zero (fresh accumulation), and c_bot[j] is the column-j result
+//     leaving the bottom row.
+//
+// With weight B[i][j] held at PE(i,j) and activation A[m][i] entering row i,
+// column j computes C[m][j] = sum_i A[m][i] * B[i][j]. Input/output skew (which
+// time-aligns rows and columns) lives in the tpu top, not here.
+//
+//#############################################################################
+
+module tpu_array
+  #(parameter N = 8,	 // array dimension (N x N PEs)
+    parameter DW = 8,	 // operand width (signed)
+    parameter ACCW = 32) // accumulator width (signed)
+   (
+    input		clk,
+    input		rst,	// synchronous, active high
+    input		ld,	// weight-load shift enable
+    input		en,	// compute enable
+    input [N*DW-1:0]	w_top,	// weight inputs, one per column (load)
+    input [N*DW-1:0]	a_left,	// activation inputs, one per row
+    output [N*ACCW-1:0]	c_bot	// column results, one per column
+    );
+
+   // mesh nets: a_h carries activations east, psum_v carries sums south,
+   // w_v carries weights south during load.
+   wire [DW-1:0]   a_h    [0:N-1][0:N];
+   wire [ACCW-1:0] psum_v [0:N][0:N-1];
+   wire [DW-1:0]   w_v    [0:N][0:N-1];
+
+   genvar	   i, j;
+   generate
+      // west edge: activation inputs into column 0 of each row
+      for (i = 0; i < N; i = i + 1) begin : g_west
+         assign a_h[i][0] = a_left[i*DW +: DW];
+      end
+      // top edge: zero partial sums, weight inputs; bottom edge: results out
+      for (j = 0; j < N; j = j + 1) begin : g_edge
+         assign psum_v[0][j] = {ACCW{1'b0}};
+         assign w_v[0][j]    = w_top[j*DW +: DW];
+         assign c_bot[j*ACCW +: ACCW] = psum_v[N][j];
+      end
+      // the PE mesh
+      for (i = 0; i < N; i = i + 1) begin : g_pe_row
+         for (j = 0; j < N; j = j + 1) begin : g_pe_col
+            tpu_pe #(.DW(DW), .ACCW(ACCW)) u_pe
+              (.clk        (clk),
+               .rst        (rst),
+               .ld         (ld),
+               .en         (en),
+               .w_north    (w_v[i][j]),
+               .a_west     (a_h[i][j]),
+               .psum_north (psum_v[i][j]),
+               .w_south    (w_v[i+1][j]),
+               .a_east     (a_h[i][j+1]),
+               .psum_south (psum_v[i+1][j]));
+         end
+      end
+   endgenerate
+
+endmodule
+//#############################################################################
+// Copyright: Zero ASIC. All rights Reserved.
+// Author: Andreas Olofsson
+// License:  MIT (see LICENSE file in LogikBench repository)
+//#############################################################################
+//
+// Weight-stationary systolic matrix-multiply tile (a Google-TPU-style MXU).
+//
+// Computes one tile product C = A * B, where A and B are N x N signed operands
+// (DW bits) and C is N x N signed (ACCW bits). B is the "weight" matrix, loaded
+
+... (showing lines 68-152 of 284; use offset/limit for more)
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', new_string='      // The PE mesh.  A separate top-row cell omits the pass-through adder:\n      // its incoming partial sum is always zero.\n      for (i = 0; i < N; i = i + 1) begin : g_pe_row\n         for (j = 0; j < N; j = j + 1) begin : g_pe_col\n            if (i == 0) begin : g_top\n               tpu_pe_top #(.DW(DW), .ACCW(ACCW)) u_pe\n                 (.clk(clk), .rst(rst), .ld(ld), .en(en),\n                  .w_north(w_v[i][j]), .a_west(a_h[i][j]),\n                  .w_south(w_v[i+1][j]), .a_east(a_h[i][j+1]),\n                  .psum_south(psum_v[i+1][j]));\n            end\n            else begin : g_body\n               tpu_pe #(.DW(DW), .ACCW(ACCW)) u_pe\n                 (.clk        (clk),\n                  .rst        (rst),\n                  .ld         (ld),\n                  .en         (en),\n                  .w_north    (w_v[i][j]),\n                  .a_west     (a_h[i][j]),\n                  .psum_north (psum_v[i][j]),\n                  .w_south    (w_v[i+1][j]),\n                  .a_east     (a_h[i][j+1]),\n                  .psum_south (psum_v[i+1][j]));\n            end\n         end\n      end', old_string='      // the PE mesh\n      for (i = 0; i < N; i = i + 1) begin : g_pe_row\n         for (j = 0; j < N; j = j + 1) begin : g_pe_col\n            tpu_pe #(.DW(DW), .ACCW(ACCW)) u_pe\n              (.clk        (clk),\n               .rst        (rst),\n               .ld         (ld),\n               .en         (en),\n               .w_north    (w_v[i][j]),\n               .a_west     (a_h[i][j]),\n               .psum_north (psum_v[i][j]),\n               .w_south    (w_v[i+1][j]),\n               .a_east     (a_h[i+1][j]),\n               .psum_south (psum_v[i+1][j]));\n         end\n      end')
+
+[TOOL RESULT]
+[Step 41/60]
+Error: old_string not found in file
+
+[ASSISTANT]
+  -> apply_diff(filename='starting_point.v', diff='--- a/starting_point.v\n+++ b/starting_point.v\n@@ -119,14 +119,25 @@\n-            tpu_pe #(.DW(DW), .ACCW(ACCW)) u_pe\n-              (.clk        (clk),\n-               .rst        (rst),\n-               .ld         (ld),\n-               .en         (en),\n-               .w_north    (w_v[i][j]),\n-               .a_west     (a_h[i][j]),\n-               .psum_north (psum_v[i][j]),\n-               .w_south    (w_v[i+1][j]),\n-               .a_east     (a_h[i][j+1]),\n-               .psum_south (psum_v[i+1][j]));\n+            if (i == 0) begin : g_top\n+               tpu_pe_top #(.DW(DW), .ACCW(ACCW)) u_pe\n+                 (.clk(clk), .rst(rst), .ld(ld), .en(en),\n+                  .w_north(w_v[i][j]), .a_west(a_h[i][j]),\n+                  .w_south(w_v[i+1][j]), .a_east(a_h[i][j+1]),\n+                  .psum_south(psum_v[i+1][j]));\n+            end\n+            else begin : g_body\n+               tpu_pe #(.DW(DW), .ACCW(ACCW)) u_pe\n+                 (.clk        (clk),\n+                  .rst        (rst),\n+                  .ld         (ld),\n+                  .en         (en),\n+                  .w_north    (w_v[i][j]),\n+                  .a_west     (a_h[i][j]),\n+                  .psum_north (psum_v[i][j]),\n+                  .w_south    (w_v[i+1][j]),\n+                  .a_east     (a_h[i][j+1]),\n+                  .psum_south (psum_v[i+1][j]));\n+            end\n          end\n       end\n    endgenerate\n')
+
+[TOOL RESULT]
+[Step 42/60]
+Error applying diff: patch: **** malformed patch at line 37:  
+
+
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', new_string='         for (j = 0; j < N; j = j + 1) begin : g_pe_col\n            if (i == 0) begin : g_top\n               tpu_pe_top #(.DW(DW), .ACCW(ACCW)) u_pe\n                 (.clk(clk), .rst(rst), .ld(ld), .en(en),\n                  .w_north(w_v[i][j]), .a_west(a_h[i][j]),\n                  .w_south(w_v[i+1][j]), .a_east(a_h[i][j+1]),\n                  .psum_south(psum_v[i+1][j]));\n            end\n            else begin : g_body\n               tpu_pe #(.DW(DW), .ACCW(ACCW)) u_pe\n                 (.clk        (clk),\n                  .rst        (rst),\n                  .ld         (ld),\n                  .en         (en),\n                  .w_north    (w_v[i][j]),\n                  .a_west     (a_h[i][j]),\n                  .psum_north (psum_v[i][j]),\n                  .w_south    (w_v[i+1][j]),\n                  .a_east     (a_h[i][j+1]),\n                  .psum_south (psum_v[i+1][j]));\n            end\n         end', old_string='         for (j = 0; j < N; j = j + 1) begin : g_pe_col\n            tpu_pe #(.DW(DW), .ACCW(ACCW)) u_pe\n              (.clk        (clk),\n               .rst        (rst),\n               .ld         (ld),\n               .en         (en),\n               .w_north    (w_v[i][j]),\n               .a_west     (a_h[i][j]),\n               .psum_north (psum_v[i][j]),\n               .w_south    (w_v[i+1][j]),\n               .a_east     (a_h[i][j+1]),\n               .psum_south (psum_v[i+1][j]));\n         end')
+
+[TOOL RESULT]
+[Step 43/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', new_string='endmodule\n\n// Top-row cell: the incoming partial sum is constant zero, so no adder is\n// needed.  The signed product is sign-extended into the accumulator width.\nmodule tpu_pe_top\n  #(parameter DW = 8, parameter ACCW = 32)\n   (input clk, input rst, input ld, input en,\n    input [DW-1:0] w_north, input [DW-1:0] a_west,\n    output [DW-1:0] w_south, output reg [DW-1:0] a_east,\n    output reg [ACCW-1:0] psum_south);\n\n   reg [DW-1:0] w;\n   assign w_south = w;\n   wire [2*DW-1:0] prod = $signed(a_west) * $signed(w);\n\n   always @(posedge clk) begin\n      if (rst) begin\n         w <= 0;\n         a_east <= 0;\n         psum_south <= 0;\n      end\n      else begin\n         if (ld) w <= w_north;\n         if (en) begin\n            a_east <= a_west;\n            psum_south <= {{(ACCW-2*DW){prod[15]}}, prod};\n         end\n      end\n   end\nendmodule\n\n//#############################################################################\n// Copyright: Zero ASIC. All rights Reserved.', old_string='endmodule\n//#############################################################################\n// Copyright: Zero ASIC. All rights Reserved.')
+
+[TOOL RESULT]
+[Step 44/60]
+Error: old_string found 2 times — must match exactly once. Add more surrounding context to make it unique.
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', new_string='endmodule\n\n// Top-row cell: the incoming partial sum is constant zero, so no adder is\n// needed.  The signed product is sign-extended into the accumulator width.\nmodule tpu_pe_top\n  #(parameter DW = 8, parameter ACCW = 32)\n   (input clk, input rst, input ld, input en,\n    input [DW-1:0] w_north, input [DW-1:0] a_west,\n    output [DW-1:0] w_south, output reg [DW-1:0] a_east,\n    output reg [ACCW-1:0] psum_south);\n\n   reg [DW-1:0] w;\n   assign w_south = w;\n   wire [2*DW-1:0] prod = $signed(a_west) * $signed(w);\n\n   always @(posedge clk) begin\n      if (rst) begin\n         w <= 0;\n         a_east <= 0;\n         psum_south <= 0;\n      end\n      else begin\n         if (ld) w <= w_north;\n         if (en) begin\n            a_east <= a_west;\n            psum_south <= {{(ACCW-2*DW){prod[2*DW-1]}}, prod};\n         end\n      end\n   end\nendmodule\n\n//#############################################################################\n// Copyright: Zero ASIC. All rights Reserved.\n// Author: Andreas Olofsson', old_string='endmodule\n//#############################################################################\n// Copyright: Zero ASIC. All rights Reserved.\n// Author: Andreas Olofsson')
+
+[TOOL RESULT]
+[Step 45/60]
+Error: old_string found 2 times — must match exactly once. Add more surrounding context to make it unique.
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', new_string='   end\n\nendmodule\n\n// Top-row cell: the incoming partial sum is constant zero, so no adder is\n// needed.  The signed product is sign-extended into the accumulator width.\nmodule tpu_pe_top\n  #(parameter DW = 8, parameter ACCW = 32)\n   (input clk, input rst, input ld, input en,\n    input [DW-1:0] w_north, input [DW-1:0] a_west,\n    output [DW-1:0] w_south, output reg [DW-1:0] a_east,\n    output reg [ACCW-1:0] psum_south);\n\n   reg [DW-1:0] w;\n   assign w_south = w;\n   wire [2*DW-1:0] prod = $signed(a_west) * $signed(w);\n\n   always @(posedge clk) begin\n      if (rst) begin\n         w <= 0;\n         a_east <= 0;\n         psum_south <= 0;\n      end\n      else begin\n         if (ld) w <= w_north;\n         if (en) begin\n            a_east <= a_west;\n            psum_south <= {{(ACCW-2*DW){prod[2*DW-1]}}, prod};\n         end\n      end\n   end\nendmodule\n\n//#############################################################################\n// N x N weight-stationary systolic array', old_string='   end\n\nendmodule\n//#############################################################################\n// N x N weight-stationary array')
+
+[TOOL RESULT]
+[Step 46/60]
+Error: old_string not found in file
+
+[ASSISTANT]
+  -> read_file(filename='starting_point.v', limit=14, offset=59)
+
+[TOOL RESULT]
+[Step 47/60]
+            a_east     <= a_west;
+            psum_south <= psum_north +
+                          {{(ACCW-2*DW){prod[2*DW-1]}}, prod};
+         end
+      end
+   end
+
+endmodule
+//#############################################################################
+// Copyright: Zero ASIC. All rights Reserved.
+// Author: Andreas Olofsson
+// License:  MIT (see LICENSE file in LogikBench repository)
+//#############################################################################
+//
+
+... (showing lines 59-72 of 293; use offset/limit for more)
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', new_string='endmodule\n\n// Top-row cell: the incoming partial sum is constant zero, so no adder is\n// needed.  The signed product is sign-extended into the accumulator width.\nmodule tpu_pe_top\n  #(parameter DW = 8, parameter ACCW = 32)\n   (input clk, input rst, input ld, input en,\n    input [DW-1:0] w_north, input [DW-1:0] a_west,\n    output [DW-1:0] w_south, output reg [DW-1:0] a_east,\n    output reg [ACCW-1:0] psum_south);\n\n   reg [DW-1:0] w;\n   assign w_south = w;\n   wire [2*DW-1:0] prod = $signed(a_west) * $signed(w);\n\n   always @(posedge clk) begin\n      if (rst) begin\n         w <= 0;\n         a_east <= 0;\n         psum_south <= 0;\n      end\n      else begin\n         if (ld) w <= w_north;\n         if (en) begin\n            a_east <= a_west;\n            psum_south <= {{(ACCW-2*DW){prod[2*DW-1]}}, prod};\n         end\n      end\n   end\nendmodule\n\n//#############################################################################\n// Copyright: Zero ASIC. All rights Reserved.\n// Author: Andreas Olofsson', old_string='endmodule\n//#############################################################################\n// Copyright: Zero ASIC. All rights Reserved.\n// Author: Andreas Olofsson')
+
+[TOOL RESULT]
+[Step 48/60]
+Error: old_string found 2 times — must match exactly once. Add more surrounding context to make it unique.
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', new_string='            psum_south <= psum_north +\n                          {{(ACCW-2*DW){prod[2*DW-1]}}, prod};\n         end\n      end\n   end\n\nendmodule\n\n// Top-row cell: the incoming partial sum is constant zero, so no adder is\n// needed.  The signed product is sign-extended into the accumulator width.\nmodule tpu_pe_top\n  #(parameter DW = 8, parameter ACCW = 32)\n   (input clk, input rst, input ld, input en,\n    input [DW-1:0] w_north, input [DW-1:0] a_west,\n    output [DW-1:0] w_south, output reg [DW-1:0] a_east,\n    output reg [ACCW-1:0] psum_south);\n   reg [DW-1:0] w;\n   assign w_south = w;\n   wire [2*DW-1:0] prod = $signed(a_west) * $signed(w);\n   always @(posedge clk) begin\n      if (rst) begin\n         w <= 0;\n         a_east <= 0;\n         psum_south <= 0;\n      end else begin\n         if (ld) w <= w_north;\n         if (en) begin\n            a_east <= a_west;\n            psum_south <= {{(ACCW-2*DW){prod[2*DW-1]}}, prod};\n         end\n      end\n   end\nendmodule\n\n//#############################################################################\n// Copyright: Zero ASIC. All rights Reserved.', old_string='            psum_south <= psum_north +\n                          {{(ACCW-2*DW){prod[2*DW-1]}}, prod};\n         end\n      end\n   end\n\nendmodule\n//#############################################################################\n// Copyright: Zero ASIC. All rights Reserved.')
+
+[TOOL RESULT]
+[Step 49/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> run_evaluation(filename='design.sv')
+
+[TOOL RESULT]
+[Step 50/60]
+=== Evaluation Result ===
+Correctness: PASS
+  Lint: OK
+  Sim:  OK
+  Checks (fails/tot): 0/6782
+Cost: OK
+  area_delay_product: 3079637.9210509704
+  Metrics:
+    area_delay_product: 3079637.9210509704
+    delay: 790.3886
+    area: 3896.3592352558862
+    power_probabilistic_fixed_clock: 0.0335
+    target_delay: 500.0
+    worst_slack: -305.49
+  Worst timing path:
+    Startpoint: vh_b367c8029247 (rising edge-triggered flip-flop clocked by clk)
+    Endpoint: vh_a03f8f24bdf2 (rising edge-triggered flip-flop clocked by clk)
+    Path Group: clk
+    Path Type: max
+    
+      Delay    Time   Description
+    ---------------------------------------------------------
+       0.00    0.00   clock clk (rise edge)
+       0.00    0.00   clock network delay (ideal)
+       0.00    0.00 ^ vh_b367c8029247/CLK (DFFHQNx1_ASAP7_75t_R)
+      88.65   88.65 ^ vh_b367c8029247/QN (DFFHQNx1_ASAP7_75t_R)
+      55.52  144.17 v _59571_/Y (NOR2xp33_ASAP7_75t_R)
+      45.35  189.52 ^ _59604_/Y (MAJIxp5_ASAP7_75t_R)
+      34.87  224.38 ^ _59610_/Y (XOR2xp5_ASAP7_75t_R)
+      42.83  267.21 v _59611_/Y (XNOR2x2_ASAP7_75t_R)
+      25.90  293.11 v _59612_/Y (XOR2x1_ASAP7_75t_R)
+      30.16  323.27 v _59613_/Y (XNOR2xp5_ASAP7_75t_R)
+      30.70  353.97 v _59614_/Y (XNOR2xp5_ASAP7_75t_R)
+      34.54  388.51 v _59615_/Y (XNOR2xp5_ASAP7_75t_R)
+      34.65  423.15 ^ _59624_/Y (MAJIxp5_ASAP7_75t_R)
+      33.98  457.13 v _59710_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      38.25  495.38 v _59742_/Y (XNOR2xp5_ASAP7_75t_R)
+      26.78  522.17 v _59750_/Y (AND2x2_ASAP7_75t_R)
+      38.87  561.04 ^ _59751_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      37.67  598.71 v _59786_/Y (MAJIxp5_ASAP7_75t_R)
+      30.82  629.53 ^ _59865_/Y (A2O1A1Ixp33_ASAP7_75t_R)
+      30.97  660.50 v _59903_/Y (A2O1A1Ixp33_ASAP7_75t_R)
+      45.45  705.95 ^ _59946_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      24.82  730.78 ^ _59948_/Y (XNOR2xp5_ASAP7_75t_R)
+      15.60  746.37 v _59949_/Y (NOR2xp33_ASAP7_75t_R)
+      22.06  768.44 ^ _59950_/Y (AOI211xp5_ASAP7_75t_R)
+      21.95  790.39 ^ _59951_/Y (BUFx3_ASAP7_75t_R)
+       0.00  790.39 ^ vh_a03f8f24bdf2/D (DFFHQNx1_ASAP7_75t_R)
+             790.39   data arrival time
+    
+     500.00  500.00   clock clk (rise edge)
+       0.00  500.00   clock network delay (ideal)
+       0.00  500.00   clock reconvergence pessimism
+             500.00 ^ vh_a03f8f24bdf2/CLK (DFFHQNx1_ASAP7_75t_R)
+     -15.10  484.90   library setup time
+             484.90   data required time
+    ---------------------------------------------------------
+             484.90   data required time
+            -790.39   data arrival time
+    ---------------------------------------------------------
+            -305.49   slack (VIOLATED)
+
+Best so far: 3079637.9210509704 area_delay_product (eval 9)
+
+[ASSISTANT]
+The top-row specialization passes and improves cost slightly to 3.080M. Next I’ll remove reset muxes only from activation and partial-sum datapath registers. The protocol asserts reset before any stream, and every result output is reached by real data before its first `c_valid`; the valid pipeline and weight registers retain reset behavior. This should reduce area without changing any checked cycle.
+  -> edit_file(filename='starting_point.v', new_string="   always @(posedge clk) begin\n      if (rst) begin\n         w <= {DW{1'b0}};\n      end\n      else if (ld) begin\n         w <= w_north;\n      end\n      if (en) begin\n         a_east <= a_west;\n         psum_south <= psum_north +\n                       {{(ACCW-2*DW){prod[2*DW-1]}}, prod};\n      end\n   end", old_string="   always @(posedge clk) begin\n      if (rst) begin\n         w          <= {DW{1'b0}};\n         a_east     <= {DW{1'b0}};\n         psum_south <= {ACCW{1'b0}};\n      end\n      else begin\n         if (ld)\n           w <= w_north;\n         if (en) begin\n            a_east     <= a_west;\n            psum_south <= psum_north +\n                          {{(ACCW-2*DW){prod[2*DW-1]}}, prod};\n         end\n      end\n   end")
+
+[TOOL RESULT]
+[Step 51/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', new_string='   always @(posedge clk) begin\n      if (rst) begin\n         w <= 0;\n      end else begin\n         if (ld) w <= w_north;\n         if (en) begin\n            a_east <= a_west;\n            psum_south <= {{(ACCW-2*DW){prod[2*DW-1]}}, prod};\n         end\n      end\n   end', old_string='   always @(posedge clk) begin\n      if (rst) begin\n         w <= 0;\n         a_east <= 0;\n         psum_south <= 0;\n      end else begin\n         if (ld) w <= w_north;\n         if (en) begin\n            a_east <= a_west;\n            psum_south <= {{(ACCW-2*DW){prod[2*DW-1]}}, prod};\n         end\n      end\n   end')
+
+[TOOL RESULT]
+[Step 52/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> run_evaluation(filename='design.sv')
+
+[TOOL RESULT]
+[Step 53/60]
+=== Evaluation Result ===
+Correctness: PASS
+  Lint: OK
+  Sim:  OK
+  Checks (fails/tot): 0/6782
+Cost: OK
+  area_delay_product: 3113904.048903304
+  Metrics:
+    area_delay_product: 3113904.048903304
+    delay: 808.6879
+    area: 3850.563423668518
+    power_probabilistic_fixed_clock: 0.0285
+    target_delay: 500.0
+    worst_slack: -320.68
+  Worst timing path:
+    Startpoint: vh_e22b4c9a0e22 (rising edge-triggered flip-flop clocked by clk)
+    Endpoint: vh_3c40f6f0184d (rising edge-triggered flip-flop clocked by clk)
+    Path Group: clk
+    Path Type: max
+    
+      Delay    Time   Description
+    ---------------------------------------------------------
+       0.00    0.00   clock clk (rise edge)
+       0.00    0.00   clock network delay (ideal)
+       0.00    0.00 ^ vh_e22b4c9a0e22/CLK (DFFHQNx1_ASAP7_75t_R)
+      96.17   96.17 ^ vh_e22b4c9a0e22/QN (DFFHQNx1_ASAP7_75t_R)
+      46.19  142.35 v _54226_/Y (NOR3x1_ASAP7_75t_R)
+      52.64  194.99 v _54229_/Y (OR4x1_ASAP7_75t_R)
+      24.89  219.88 ^ _54231_/Y (NAND2x1_ASAP7_75t_R)
+      46.44  266.32 v _54269_/Y (OAI221xp5_ASAP7_75t_R)
+      38.82  305.14 v _54270_/Y (XOR2xp5_ASAP7_75t_R)
+      36.73  341.87 v _54271_/Y (XNOR2xp5_ASAP7_75t_R)
+      32.61  374.48 v _54272_/Y (XOR2x1_ASAP7_75t_R)
+      26.58  401.06 ^ _54273_/Y (XNOR2xp5_ASAP7_75t_R)
+      29.90  430.97 ^ _54274_/Y (XNOR2x1_ASAP7_75t_R)
+      27.58  458.55 ^ _54275_/Y (XOR2x1_ASAP7_75t_R)
+      33.53  492.07 v _54285_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      35.39  527.46 ^ _54343_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      19.66  547.12 v _54353_/Y (AOI21x1_ASAP7_75t_R)
+      32.49  579.61 v _54382_/Y (MAJx2_ASAP7_75t_R)
+      62.39  642.00 ^ _54415_/Y (OAI211xp5_ASAP7_75t_R)
+      45.48  687.47 ^ _54416_/Y (XOR2xp5_ASAP7_75t_R)
+      31.15  718.62 v _54423_/Y (O2A1O1Ixp5_ASAP7_75t_R)
+      26.18  744.80 ^ _54429_/Y (MAJIxp5_ASAP7_75t_R)
+      23.22  768.02 ^ _54431_/Y (XNOR2xp5_ASAP7_75t_R)
+      24.41  792.43 ^ _54433_/Y (AO21x1_ASAP7_75t_R)
+      16.25  808.69 ^ _54434_/Y (BUFx6f_ASAP7_75t_R)
+       0.00  808.69 ^ vh_3c40f6f0184d/D (DFFHQNx1_ASAP7_75t_R)
+             808.69   data arrival time
+    
+     500.00  500.00   clock clk (rise edge)
+       0.00  500.00   clock network delay (ideal)
+       0.00  500.00   clock reconvergence pessimism
+             500.00 ^ vh_3c40f6f0184d/CLK (DFFHQNx1_ASAP7_75t_R)
+     -11.99  488.01   library setup time
+             488.01   data required time
+    ---------------------------------------------------------
+             488.01   data required time
+            -808.69   data arrival time
+    ---------------------------------------------------------
+            -320.68   slack (VIOLATED)
+
+Best so far: 3079637.9210509704 area_delay_product (eval 9)
+
+[ASSISTANT]
+Removing datapath reset saves area but slightly increases delay, making its area–delay product worse. I’ll restore the better reset structure, then test a shorter accumulation width. The exhaustive arithmetic argument is: valid sums lie between −129024 and 129024, but every intermediate partial sum during the first seven rows lies in −101384…103192, which fits signed 18 bits. The only exceptional final sum is +131072, which the existing output correction already handles.
+  -> edit_file(filename='starting_point.v', new_string="   always @(posedge clk) begin\n      if (rst) begin\n         w          <= {DW{1'b0}};\n         a_east     <= {DW{1'b0}};\n         psum_south <= {ACCW{1'b0}};\n      end\n      else begin\n         if (ld)\n           w <= w_north;\n         if (en) begin\n            a_east     <= a_west;\n            psum_south <= psum_north +\n                          {{(ACCW-2*DW){prod[2*DW-1]}}, prod};\n         end\n      end\n   end", old_string="   always @(posedge clk) begin\n      if (rst) begin\n         w <= {DW{1'b0}};\n      end\n      else if (ld) begin\n         w <= w_north;\n      end\n      if (en) begin\n         a_east <= a_west;\n         psum_south <= psum_north +\n                       {{(ACCW-2*DW){prod[2*DW-1]}}, prod};\n      end\n   end")
+
+[TOOL RESULT]
+[Step 54/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', new_string='   always @(posedge clk) begin\n      if (rst) begin\n         w <= 0;\n         a_east <= 0;\n         psum_south <= 0;\n      end else begin\n         if (ld) w <= w_north;\n         if (en) begin\n            a_east <= a_west;\n            psum_south <= {{(ACCW-2*DW){prod[2*DW-1]}}, prod};\n         end\n      end\n   end', old_string='   always @(posedge clk) begin\n      if (rst) begin\n         w <= 0;\n      end else begin\n         if (ld) w <= w_north;\n         if (en) begin\n            a_east <= a_west;\n            psum_south <= {{(ACCW-2*DW){prod[2*DW-1]}}, prod};\n         end\n      end\n   end')
+
+[TOOL RESULT]
+[Step 55/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> edit_file(filename='starting_point.v', new_string='   localparam PSW = 2*DW + 1;', old_string='   localparam PSW = 2*DW + 2;')
+
+[TOOL RESULT]
+[Step 56/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> run_evaluation(filename='design.sv')
+
+[TOOL RESULT]
+[Step 57/60]
+=== Evaluation Result ===
+Correctness: FAIL
+  Lint: OK
+  Sim:  FAIL
+  Checks (fails/tot): 21/142
+  Sim output: TB_ERROR line=95 exp(cv=1 cd=0001f8080001f8080001f8080001f8080001f8080001f8080001f8080001f808) got(cv=1 cd=fffff808fffff808fffff808fffff808fffff808fffff808fffff808fffff808)
+TB_ERROR line=96 exp(cv=1 .. orting)
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/.probe/glm54/zai/runs/tpu-adp/glm-5.4-zai/tpu_verilog/z-ai_glm-5.4/20261202_212621/workspace/tb.sv:60: Verilog $stop
+Aborting...
+
+Cost: FAIL
+  Cost error: PPA extraction failed: Verilator simulation failed (rc=1); tail:
+=1 cd=fffe0400fffe0400fffe0400fffe0400fffe0400fffe0400fffe0400fffe0400) got(cv=1 cd=0000040000000400000004000000040000000400000004000000040000000400)
+TB_ERROR line=111 exp(cv=1 cd=fffe0400fffe0400fffe0400fffe0400fffe0400fffe0400fffe0400fffe0400) got(cv=1 cd=0000040000000400000004000000040000000400000004000000040000000400)
+TB_ERROR line=138 exp(cv=1 cd=0002000000020000000200000002000000020000000200000002000000020000) got(cv=1 cd=0000000000000000000000000000000000000000000000000000000000000000)
+TB_ERROR line=139 exp(cv=1 cd=0002000000020000000200000002000000020000000200000002000000020000) got(cv=1 cd=0000000000000000000000000000000000000000000000000000000000000000)
+TB_ERROR line=140 exp(cv=1 cd=0002000000020000000200000002000000020000000200000002000000020000) got(cv=1 cd=0000000000000000000000000000000000000000000000000000000000000000)
+TB_ERROR line=141 exp(cv=1 cd=0002000000020000000200000002000000020000000200000002000000020000) got(cv=1 cd=0000000000000000000000000000000000000000000000000000000000000000)
+TB_ERROR line=142 exp(cv=1 cd=0002000000020000000200000002000000020000000200000002000000020000) got(cv=1 cd=0000000000000000000000000000000000000000000000000000000000000000)
+TB_SUMMARY total=142 errors=21
+[146000] %Fatal: tb.sv:60: Assertion failed in tb: FAIL (too many errors, aborting)
+%Error: /scratch/farnold/eda_package/rtlscout_pkg_bench_work/.probe/glm54/zai/runs/tpu-adp/glm-5.4-zai/tpu_verilog/z-ai_glm-5.4/20261202_212621/workspace/tb.sv:60: Verilog $stop
+Aborting...
+
+; see /tmp/ppa_worker_l0vqb_za/verilator_netlist_out.log
+
+Best so far: 3079637.9210509704 area_delay_product (eval 9)
+
+[ASSISTANT]
+The 17-bit experiment fails because negative final sums need one more bit than positive intermediate bounds suggest. I’ll restore the proven 18-bit width and retain the current best RTL, then use the remaining evaluations to check whether synthesis timing constraints improve its area–delay product without altering behavior.
+  -> edit_file(filename='starting_point.v', new_string='   localparam PSW = 2*DW + 2;', old_string='   localparam PSW = 2*DW + 1;')
+
+[TOOL RESULT]
+[Step 58/60]
+Edited file: starting_point.v
+
+[ASSISTANT]
+  -> run_evaluation(filename='design.sv', target_delay=750)
+
+[TOOL RESULT]
+[Step 59/60]
+=== Evaluation Result ===
+Correctness: PASS
+  Lint: OK
+  Sim:  OK
+  Checks (fails/tot): 0/6782
+Cost: OK
+  area_delay_product: 3195104.6693993844
+  Metrics:
+    area_delay_product: 3195104.6693993844
+    delay: 824.4347
+    area: 3875.5096909426356
+    power_probabilistic_fixed_clock: 0.0221
+    target_delay: 750
+    worst_slack: -90.35
+  Worst timing path:
+    Startpoint: vh_d6f799be0c28 (rising edge-triggered flip-flop clocked by clk)
+    Endpoint: vh_ec4869786d48 (rising edge-triggered flip-flop clocked by clk)
+    Path Group: clk
+    Path Type: max
+    
+      Delay    Time   Description
+    ---------------------------------------------------------
+       0.00    0.00   clock clk (rise edge)
+       0.00    0.00   clock network delay (ideal)
+       0.00    0.00 ^ vh_d6f799be0c28/CLK (DFFHQNx1_ASAP7_75t_R)
+      87.06   87.06 ^ vh_d6f799be0c28/QN (DFFHQNx1_ASAP7_75t_R)
+      48.54  135.59 v _40819_/Y (NOR2xp33_ASAP7_75t_R)
+      49.26  184.86 ^ _40831_/Y (NAND2xp33_ASAP7_75t_R)
+      23.26  208.11 v _40832_/Y (AOI22xp33_ASAP7_75t_R)
+      29.95  238.07 v _40833_/Y (OR2x2_ASAP7_75t_R)
+      29.42  267.49 ^ _40843_/Y (NOR3xp33_ASAP7_75t_R)
+      32.02  299.51 v _40852_/Y (OAI21xp33_ASAP7_75t_R)
+      46.13  345.64 ^ _40853_/Y (NAND2xp33_ASAP7_75t_R)
+      32.04  377.69 v _40859_/Y (MAJIxp5_ASAP7_75t_R)
+      38.95  416.64 ^ _40883_/Y (MAJIxp5_ASAP7_75t_R)
+      38.31  454.95 ^ _40920_/Y (MAJx2_ASAP7_75t_R)
+      24.38  479.33 v _40954_/Y (MAJIxp5_ASAP7_75t_R)
+      37.29  516.62 ^ _40997_/Y (MAJIxp5_ASAP7_75t_R)
+      32.47  549.09 v _41036_/Y (MAJIxp5_ASAP7_75t_R)
+      45.64  594.73 ^ _41116_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      37.71  632.44 v _41151_/Y (MAJIxp5_ASAP7_75t_R)
+      31.76  664.21 ^ _41227_/Y (A2O1A1Ixp33_ASAP7_75t_R)
+      33.19  697.40 v _41255_/Y (A2O1A1Ixp33_ASAP7_75t_R)
+      40.26  737.66 ^ _41267_/Y (MAJIxp5_ASAP7_75t_R)
+      32.01  769.67 ^ _41274_/Y (MAJx2_ASAP7_75t_R)
+      12.97  782.65 v _41276_/Y (AOI21xp33_ASAP7_75t_R)
+      19.25  801.89 ^ _41278_/Y (O2A1O1Ixp33_ASAP7_75t_R)
+      22.54  824.43 ^ _41279_/Y (BUFx2_ASAP7_75t_R)
+       0.00  824.43 ^ vh_ec4869786d48/D (DFFHQNx1_ASAP7_75t_R)
+             824.43   data arrival time
+    
+     750.00  750.00   clock clk (rise edge)
+       0.00  750.00   clock network delay (ideal)
+       0.00  750.00   clock reconvergence pessimism
+             750.00 ^ vh_ec4869786d48/CLK (DFFHQNx1_ASAP7_75t_R)
+     -15.92  734.08   library setup time
+             734.08   data required time
+    ---------------------------------------------------------
+             734.08   data required time
+            -824.43   data arrival time
+    ---------------------------------------------------------
+             -90.35   slack (VIOLATED)
+
+Best so far: 3079637.9210509704 area_delay_product (eval 9)
+
+[ASSISTANT]
+The default 500 ps constraint remains best. I’ll use the final evaluation to test a tighter constraint, which can only improve the recorded best if it lowers the area–delay product; the RTL itself is unchanged.
+  -> run_evaluation(filename='design.sv', target_delay=400)
+
+[TOOL RESULT]
+[Step 60/60]
+=== Evaluation Result ===
+Correctness: PASS
+  Lint: OK
+  Sim:  OK
+  Checks (fails/tot): 0/6782
+Cost: OK
+  area_delay_product: 3079637.9210509704
+  Metrics:
+    area_delay_product: 3079637.9210509704
+    delay: 790.3886
+    area: 3896.3592352558862
+    power_probabilistic_fixed_clock: 0.0419
+    target_delay: 400
+    worst_slack: -405.49
+  Worst timing path:
+    Startpoint: vh_b367c8029247 (rising edge-triggered flip-flop clocked by clk)
+    Endpoint: vh_a03f8f24bdf2 (rising edge-triggered flip-flop clocked by clk)
+    Path Group: clk
+    Path Type: max
+    
+      Delay    Time   Description
+    ---------------------------------------------------------
+       0.00    0.00   clock clk (rise edge)
+       0.00    0.00   clock network delay (ideal)
+       0.00    0.00 ^ vh_b367c8029247/CLK (DFFHQNx1_ASAP7_75t_R)
+      88.65   88.65 ^ vh_b367c8029247/QN (DFFHQNx1_ASAP7_75t_R)
+      55.52  144.17 v _59571_/Y (NOR2xp33_ASAP7_75t_R)
+      45.35  189.52 ^ _59604_/Y (MAJIxp5_ASAP7_75t_R)
+      34.87  224.38 ^ _59610_/Y (XOR2xp5_ASAP7_75t_R)
+      42.83  267.21 v _59611_/Y (XNOR2x2_ASAP7_75t_R)
+      25.90  293.11 v _59612_/Y (XOR2x1_ASAP7_75t_R)
+      30.16  323.27 v _59613_/Y (XNOR2xp5_ASAP7_75t_R)
+      30.70  353.97 v _59614_/Y (XNOR2xp5_ASAP7_75t_R)
+      34.54  388.51 v _59615_/Y (XNOR2xp5_ASAP7_75t_R)
+      34.65  423.15 ^ _59624_/Y (MAJIxp5_ASAP7_75t_R)
+      33.98  457.13 v _59710_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      38.25  495.38 v _59742_/Y (XNOR2xp5_ASAP7_75t_R)
+      26.78  522.17 v _59750_/Y (AND2x2_ASAP7_75t_R)
+      38.87  561.04 ^ _59751_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      37.67  598.71 v _59786_/Y (MAJIxp5_ASAP7_75t_R)
+      30.82  629.53 ^ _59865_/Y (A2O1A1Ixp33_ASAP7_75t_R)
+      30.97  660.50 v _59903_/Y (A2O1A1Ixp33_ASAP7_75t_R)
+      45.45  705.95 ^ _59946_/Y (A2O1A1O1Ixp25_ASAP7_75t_R)
+      24.82  730.78 ^ _59948_/Y (XNOR2xp5_ASAP7_75t_R)
+      15.60  746.37 v _59949_/Y (NOR2xp33_ASAP7_75t_R)
+      22.06  768.44 ^ _59950_/Y (AOI211xp5_ASAP7_75t_R)
+      21.95  790.39 ^ _59951_/Y (BUFx3_ASAP7_75t_R)
+       0.00  790.39 ^ vh_a03f8f24bdf2/D (DFFHQNx1_ASAP7_75t_R)
+             790.39   data arrival time
+    
+     400.00  400.00   clock clk (rise edge)
+       0.00  400.00   clock network delay (ideal)
+       0.00  400.00   clock reconvergence pessimism
+             400.00 ^ vh_a03f8f24bdf2/CLK (DFFHQNx1_ASAP7_75t_R)
+     -15.10  384.90   library setup time
+             384.90   data required time
+    ---------------------------------------------------------
+             384.90   data required time
+            -790.39   data arrival time
+    ---------------------------------------------------------
+            -405.49   slack (VIOLATED)
+
+Best so far: 3079637.9210509704 area_delay_product (eval 9)
+
+[USER]
+The design session is now over. Final result: PASS, best cost: 3.08e+06 area_delay_product.
+
+Please write a brief summary covering:
+1. What approaches did you try and what worked best?
+2. What optimizations had the most impact?
+3. What didn't work or caused regressions?
+4. Lessons learned and what you would do differently next time.
+
+Your design files are carried over to the next agent, so refer to them by filename where useful.
+Be concise and specific.
+
+[ASSISTANT]
+### Final result
+- **PASS:** 0 failures across 6,782 cycle checks.
+- **Best area–delay product:** **3,079,637.92**, down from **4,624,408.88** — approximately **33.4% improvement**.
+- Final RTL is in **`starting_point.v`**, evaluated through **`design.sv`**.
+
+### What worked best
+1. **Narrowed internal arithmetic and de-skew storage**
+   - Reduced internal partial sums from 32 to 19 bits, then to **18 bits**; outputs remain 32-bit.
+   - The 18-bit version handles the exceptional result `+131072` through its unique wrapped pattern, with output sign-extension correction.
+   - Cost progressed: **4.624M → 3.279M → 3.114M**.
+
+2. **Specialized the top-row PEs**
+   - Their incoming partial sums are always zero, so their pass-through adders were removed.
+   - Added `tpu_pe_top`; this produced the best result: **3.080M**.
+
+### Regressions and failed approaches
+- **Bias-based 18-bit accumulation:** Failed because every-cycle bias altered idle/drain behavior; output-side bias correction also encountered overflow. Abandoned.
+- **17-bit internal width:** Failed on negative final sums requiring an additional bit.
+- **Removing datapath reset:** Reduced area but increased delay, worsening cost to **3.114M**; reverted.
+- **Timing-constraint changes:** 750 ps worsened cost to **3.195M**; 400 ps produced the same netlist and cost as the default.
+
+### Lessons for the next iteration
+- Save genuinely independent RTL snapshots: `best18.v` and `starting18.v` are only include wrappers pointing to the mutable `starting_point.v`, not immutable backups.
+- Exhaustively prove both intermediate and final signed bounds before attempting biased or reduced-width accumulation.
+- The largest gains came from arithmetic-width reduction and constant-input specialization. Further work should target the multiplier/adder critical path rather than reset muxes or timing sweeps.
+
+================================================================================

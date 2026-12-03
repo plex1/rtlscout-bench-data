@@ -1,0 +1,27 @@
+## Summary
+
+### 1. Approaches tried
+- **Baseline (`starting_point.v`)**: straightforward unpack → 11×11 multiply → LZC normalize → round → pack. ADP 145,429.
+- **v2**: pre-normalize subnormal inputs + unified variable right-shift for both normal/subnormal results. Correct but slower (155,859) — the unified 6-bit barrel shifter sat on every path.
+- **v3**: separate normal/subnormal datapaths (correct after fixing effective-exponent/offset bugs), but never beat baseline due to redundant shifting logic.
+- **v4 (winner, 120,046)**: pre-normalization + dual path + implicit-bit product decomposition.
+- **v5–v8**: micro-variants of v4 (single shared LZC, fused 3-operand product expression, merged rounding increment, clamped sticky-mask decoder) — all correct but all regressed (123k–135k).
+
+### 2. Highest-impact optimizations (in `v4.v`)
+1. **Pre-normalizing subnormal inputs** with one shared leading-one counter + barrel shifter (valid because at most one input is subnormal when the result ≠ 0) — removes the wide 22-bit post-product normalizer.
+2. **Shrinking the multiplier to 10×10** via `prod = 2²⁰ + (Fa+Fb)·2¹⁰ + Fa·Fb` — the single biggest area win.
+3. **Split rounding paths**: normal path uses only a 1-of-2 mux (shift 10/11) with fixed guard/sticky ORs; only the (timing-critical-free) subnormal path pays for a 12-bit barrel shifter.
+4. **Early exponent increments (E0/E1/E2) with late muxes only**.
+
+### 3. What didn't work
+- Unified normal/subnormal shift (v2): barrel shifter on all paths → +7% ADP.
+- Single shared LZC (v5), fused product expression (v6), merged rounding incrementer (v7), clamped sticky mask (v8): each 3–12% worse than v4 — Yosys maps v4's explicit structure better.
+- `target_delay` sweeps barely moved ADP (124k at 1400 ps vs 120k at 500 ps).
+- Several correctness traps cost steps: concatenation-width truncation of `Fa+Fb` inside a concat, bit-slice indexing (`prod[20:11]`) errors, and overflow detection needing the *true* fraction carry (`ru & &f`) rather than the round-up signal alone.
+
+### 4. Lessons / next steps
+- Get exponent/offset algebra right on paper first — most failed evaluations were off-by-one exponent-offset mistakes, not architecture problems.
+- The explicit structural decomposition (v4) beat "clever" fused expressions; don't assume letting synthesis re-associate helps.
+- With more steps I would try: hardwiring the 10×10 array as a Wallace-tree-free CSA structure, moving the subnormal sticky computation off `prod` (compute from raw fields), and trying `target_delay ≈ 1100–1300` on v4 (the 1400-ps run showed positive slack at lower area — a point between 500 and 1400 may minimize ADP further).
+
+**Final design: `v4.v` — PASS, ADP 120,046 (−17.5% vs baseline), 0/18,874,371 errors.**

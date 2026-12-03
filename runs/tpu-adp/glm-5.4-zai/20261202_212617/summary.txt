@@ -1,0 +1,38 @@
+## Summary
+
+### Final result
+**PASS, area_delay_product = 2,142,116** — a 54% improvement over the baseline `starting_point.v` (4,624,409). Best design: `design_v15.v`.
+
+### 1. Approaches tried (in order of progression)
+
+| Design | Key idea | ADP |
+|---|---|---|
+| `starting_point.v` | reference (given) | 4,624,409 |
+| `design_v2.v` | merged skew/PE activation regs, per-row accumulator widths | 3,262,816 |
+| `design_v3.v` | carry-save accumulation (3:2 compressor per PE) | 2,916,321 |
+| `design_v4/v12/v14.v` | full Wallace tree absorbing the 8 partial products + accumulator; shared-XOR CSA | 2,371,415 |
+| `design_v15.v` | **radix-4 Booth recoding** + Wallace tree | **2,142,116** |
+
+### 2. Highest-impact optimizations
+- **Carry-save (redundant) accumulation** — removed the carry-propagate adder from the per-cycle loop (~290 ps). The only CPA sits after the bottom row, behind de-skew registers, where there is slack.
+- **Wallace tree absorbing the multiplier and accumulator** — the 8 partial products, the accumulator sum vector, and the shifted carry vector are compressed in one 5-level tree. No multiplier CPA at all.
+- **Radix-4 Booth recoding** (biggest single win, ~10%): halves partial products 8→4, cutting the tree to 4 levels and shrinking area from 4457 to 4003. The Booth control signals (`sa`, `s2`, `ng`) are decoded **once per column at the array top** and shift down with the weights, so PEs carry no decode logic.
+- **Sharing the `a^b` term** in the 3:2 compressor between sum and carry outputs (v12) — a free ~6% area/delay win over the naive majority formulation.
+- **Merged activation skew + PE activation registers** into a single shift chain per row, eliminating 8 dead registers from the reference.
+
+### 3. What didn't work / regressed
+- **Carry-resolved-at-top (v6)**: doing the column CPA at the array top to eliminate de-skew registers failed — column *j*'s result needs `N-j` cycles of delay, not `N-1-j`, because the row-0 PE output register already adds one cycle.
+- **CPA inside the bottom-row PE (v7)**: placed the CPA right on the register D-input after the tree → 814 ps critical path. CPAs must sit *between* pipeline registers, never at the end of a chain.
+- **Per-row accumulator widths (v11)**: incorrect — truncating a carry-save pair is not value-preserving; sign-extension across widths doesn't compose with the shifted carry.
+- **W=18 bits**: overflows on the extreme tile (+128·−128·8 = −2^17 needs 19 bits). 19 is the exact minimum.
+- **AND-mask instead of mux for Booth/select gating (v9, v12-AND)**: consistently ~1.5–2% worse than the mux form.
+- **Row-0 tree slimming (v10)**: local simplification made *other* rows' paths worse — synthesis mapping is global, so "obvious" local improvements can backfire.
+- **Folding the Booth complement into a full-width XOR mask**: arithmetically wrong (the mask spans bits the partial product doesn't occupy).
+
+### 4. Lessons learned
+- The multiply-accumulate structure is everything; `target_delay` was a minor knob (500 ps default was best; 300/700 both worse).
+- Write RTL in the form that gives Yosys the best mapping (e.g., shared-XOR CSA), since the synthesizer's cell choices dominate the delay.
+- Verify arithmetic identities against the *extreme* test vectors before trusting a width or algebraic simplification.
+- Each change is a coin flip on netlist quality — evaluate every variant; several "obvious" improvements regressed.
+
+**Next steps I'd take:** try radix-8 Booth (3 partial products, 3-level tree), explore a 4:2-compressor-based tree, and sweep the Booth-select logic formulation since it remains on the critical path.

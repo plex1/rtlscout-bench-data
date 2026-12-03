@@ -1,0 +1,21 @@
+## Session Summary
+
+**Final result:** `design.sv` — PASS, ADP **782,472** (baseline `starting_point.v`: 968,045 → **19% improvement**).
+
+### 1. Approaches tried & what worked best
+The design is a from-scratch rewrite of the pipelined posit dot-product unit preserving the reference's exact bit-level quirks (ALIGN_WIDTH=14 truncation, CSA carry truncation, encoder regime template). Key wins, in order of impact:
+
+- **Replacing the radix-4 Booth carry-save multiplier with a plain `a*b` product** (the 6×6 mantissa product fits exactly in 12 bits, and the reference's `mul_sum + mul_carry` reduces to that value mod 2¹²). This also let stage 2 register one 12-bit product instead of two 12-bit carry-save vectors.
+- **Two's-complement via XOR + popcount**: each lane's `sign ? (~m+1) : m` became `m ^ {16{sign}}`, with the per-lane "+1" corrections aggregated into a single popcount-of-signs constant operand added to the CSA tree. This deleted 17 hardwired 20-bit incrementers + muxes.
+- **Moving the sign XOR ahead of the pipe3 register** (folding it into the barrel-shifter output, with the sign bit carried alongside for sign-extension replication). This cut the stage 3→4 critical path by a full XOR level.
+- **Rewriting the comparator as an unsigned compare of the sign-flipped key** `{~sign, low[W-1:0]}` — provably identical to the reference's case statement, and synthesizes much smaller/faster.
+
+### 2. Regressions / what didn't work
+- **Linear (4:2-at-a-time) CSA tree**: ADP blew up to 1.45M (delay 1494ps) — the recursive halving tree is far better.
+- **Moving the comparator tree into stage 2** (parallel with alignment): cascaded comp-tree + barrel-shifter delay, ADP 1.20M. Reverted.
+- Several correctness bugs found the hard way: the encoder regime template must be `~1 = 0x7FFE`, not all-ones; the LZC priority direction; and most subtly, **deleting the `pipe3_rg_exp_max` register broke pipeline alignment** — the exponent path needs exactly 3 pipeline registers (pipe2→pipe3→pipe4) to stay aligned with the 5-cycle sum path, even though the value is "just delayed". Diagnosed via the error pattern (output = next vector's expected value).
+
+### 3. Lessons learned
+- Bit-exact replication of reference quirks requires matching *expression widths*, not just values (several `assign` truncations in the reference are load-bearing).
+- Keep a known-good copy before each experiment — I had to reconstruct the passing design once after overwriting it.
+- Structural moves (register placement, XOR folding) gave much larger gains than retiming; the pipeline cut points are the dominant delay lever in multi-stage designs.

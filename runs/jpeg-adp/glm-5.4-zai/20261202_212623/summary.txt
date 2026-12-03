@@ -1,0 +1,36 @@
+## Summary
+
+**Final result: PASS, area_delay_product 6,509,908** (vs. 9,496,575 for the unmodified starting point â a 31% reduction). Best design: `design_v4.v` (also included via `design.v`).
+
+### 1. Approaches tried
+
+| File | Approach | Result |
+|---|---|---|
+| `design.v` (initial) | `include "starting_point.v"` (original core_jpeg RTL) | PASS, 9.50M |
+| `design_v1.v` | Narrowed widths only, original structure | FAIL (output-stage latency bug) |
+| `design_v2.v` | Parameterized 1-D module, narrowed datapaths, folded output stage | PASS, 8.57M |
+| `design_v3.v` | + restructured corner turn (column buffer) | PASS, 6.53M |
+| `design_v4.v` | + minor output-stage re-timing | **PASS, 6.51M (best)** |
+| `design_v5/v6` | Further retiming / shift-add `Ã181` experiments | FAIL / abandoned |
+
+### 2. Highest-impact optimizations
+
+- **Corner-turn restructuring (biggest win, 8.57M â 6.53M).** The original used four 32Ã32 dual-port RAMs whose inferred 32:1 read mux drove the critical path (~2.1 Âµs). Since the synthesis flow maps all memories to registers+muxes anyway, I replaced them with a **double-buffered row-major register store** (written one value per beat) plus an 8-entry **column buffer** re-loaded every 8 beats via an 8:1 column mux, and a 2:1 even/odd-row select per lane. This both shrank the mux logic and removed it from the critical path (delay fell from 2222 ps to 1623 ps).
+- **Datapath narrowing.** With proven output ranges (row pass |out| < 2^20, column pass < 2^17), the transpose storage went from 32 bits to 20 bits and the row-pass multipliers from 32Ã16 to 16Ã13 (products 29 bits), saving substantial area at no correctness cost.
+- **Shared parameterized 1-D module** for both passes (identical AAN schedules), with the column-major index permutation reduced from a 64-entry case table to the wire `{ptr[2:0], ptr[5:3]}`.
+- **`/256` division replaced** by `>>> 8` plus a one-bit truncation-toward-zero fix-up (`p[31] & (|p[7:0])`), eliminating a synthesized divider.
+
+### 3. What didn't work / regressions
+
+- **Shortening the valid latency to 6 cycles (v1/v2):** the output register `block_out[1]` (written at beat 7) must be readable 11 cycles later; shortening the chain broke later blocks. Fixed by computing s5/s6 combinationally at beat 7 and writing all eight outputs at beats 3/6/7 with a 7-cycle latency.
+- **Writing `block_out[7]` directly at beat 3 (v4 iteration):** that register is re-used by the next 8-beat group before it is read; the original's `block_out_tmp` staging exists for exactly this reason and had to be kept.
+- **Retiming the Ã181 multiply into a register (v5):** produced consistent errors of Â±0x200; not resolved within budget. The safe path (Ã181 evaluated at beat 7, exactly as the original) was kept.
+- **`target_delay` sweeps:** 3000 ps made cost worse (7.02M); 100 ps left it unchanged. The RTL structure, not the timing constraint, is the real lever here.
+
+### 4. Lessons learned
+
+- **Verify numeric ranges precisely before narrowing widths** â my first range analysis missed that `o_t6 â o_t5` can exceed 2^30, which cost several debugging steps. A quick exhaustive/boundary check of intermediate magnitudes would have caught it.
+- **When copying an original design, preserve its exact cycle schedule for shared registers** â the "why" behind apparently redundant staging registers (like `block_out_tmp`) is usually a read/write timing conflict one group later.
+- **Mux restructuring is legitimate and very effective** when memories are synthesized as register files; decomposing a 32:1 mux into 8:1 + 2:1 stages cut both area and delay.
+- **Bisect changes one at a time.** Two of my failures came from combining a width change with a structural change, making the root cause ambiguous.
+- **Next time:** spend the saved budget on retiming the Ã181 product with a rigorous diff against the golden cycle (e.g., dumping internal signals), and try replacing the Ã181 multiply with a shift-add tree *only after* confirming the baseline still passes.

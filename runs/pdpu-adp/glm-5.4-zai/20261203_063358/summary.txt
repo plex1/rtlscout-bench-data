@@ -1,0 +1,30 @@
+## Summary
+
+**Final result: PASS, best cost 873,228 area_delay_product** (baseline starting point: 968,045 → **10% improvement**). The best validated configuration is `design.v` as evaluated at step 59.
+
+### 1. Approaches tried / what worked best
+
+| Variant | Result |
+|---|---|
+| `starting_point.v` (Booth multipliers, reference pipeline) | 968,045 |
+| Direct 4×4 multiply replacing Booth multiplier + narrower encoder shifter (`design.v` v1) | 923,024 |
+| **+ unsigned (+64-biased) exponent max tree** (`design.v`, final) | **873,228** ✅ |
+| Deferred negation / rebalanced pipeline cut | 909k–1.11M ❌ |
+| Flattened 2-level barrel shifter | 944k ❌ |
+| `target_delay=1000` | 919k ❌ (default 500ps is better) |
+
+### 2. Most impactful optimizations
+- **Replacing the radix-4 Booth multiplier + CSA tree with a direct 4×4 multiply** (bit-exact, since only the 8-bit sum is consumed): ~45k ADP.
+- **Replacing the reference comparator tree with a signed/unsigned max tree over +64-biased exponents** (bias cancels exactly mod 2⁷): ~50k ADP, and removed 17 wide sign-magnitude comparators.
+- **Narrowing the posit encoder's shift network** from a 31-bit right-shift barrel to a left shift inside a 29-bit window (bit-exact given the observed bit range).
+
+### 3. What didn't work / regressions
+- **XOR + popcount accumulation rewrite**: mathematically exact *as a sum*, but the reference 4:2 compressor mis-weights `carry_temp` (weight 2¹⁹ instead of 2²⁰), so the reference CSA tree's truncation error is **structure-dependent**. Adding an 18th popcount operand changed the wrap pattern → 76k mismatches. Conclusion: the 17-operand tree must be kept verbatim.
+- **Moving alignment shift-amount computation into stage 2**: made max→subtract→clip the critical path (1.11M).
+- **Deferring two's-complement negation past the pipe3 register**: pushed CSA + final adder into the critical path (909k).
+- **Custom LZC priority-encoder tree**: width bug at the leaf; reverting to the reference LZC structure fixed 1.8M failures.
+
+### 4. Lessons learned / next steps
+- The oracle's bugs (comparator sign asymmetry, 4:2 carry mis-weighting) are part of the spec — every "algebraic cleanup" must be verified bit-exact against the *reference structure*, not just mathematically.
+- Pipeline cut placement matters as much as logic simplification; both attempts to move work across registers regressed.
+- **Important for the next agent:** the very last edit to `design.v` (step 60, XOR+popcount with a `sc3_dummy` placeholder) was **never evaluated and is not syntactically valid** — revert `design.v` to the step-59 state (the 873,228 configuration) before any further work. Remaining promising levers: retiming the multiply into stage 0/1 boundary, and synthesizing the 17-operand CSA with a regular 4:2 tree only if the reference's truncation quirk is first reproduced exactly.

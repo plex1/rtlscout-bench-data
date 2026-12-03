@@ -1,0 +1,37 @@
+## TPU MXU Optimization Summary
+
+### Final Result
+- **Best design: `opt14.v`** â PASS, **area_delay_product = 2,565,966** (delay 570.4 ps, area 4498.9)
+- Starting point: 4,624,409 â **~44.5% reduction**
+
+### Approaches Tried & What Worked Best
+
+| Design | Key idea | ADP | Outcome |
+|---|---|---|---|
+| `starting_point.v` | baseline (32b ripple accumulators) | 4.62M | baseline |
+| `opt1.v` | narrow accumulators to 19b | 3.27M | big win, cheap |
+| `opt4.v` | carry-save (CSA) accumulator chain | 2.88M | delay 665ps |
+| `opt7.v` | **product retiming** + 18b CPA | 2.64M | key structural win |
+| `opt8.v` | + Sklansky prefix adders | 2.64M | marginal |
+| `opt14.v` | **split multiply into two 4Ã8 chunks + CSA+CPA accumulate** | **2.57M** | **best** |
+| `opt15/16.v` | carry-save product through deskew | 2.60M / 2.86M | close but worse |
+
+### Highest-Impact Optimizations
+1. **Narrowing accumulators** (32â19/18b): ~30% area cut for free â values provably fit (|Î£ 8 products of 8b signed| â¤ 2Â¹â·).
+2. **Product retiming** (opt7): register each PE's product, accumulate it one row south. Splits `FFâmultâwide-addâFF` into two short pipeline stages while staying cycle-exact. Biggest delay win (830â623ps).
+3. **Carry-save accumulation** instead of a serial adder chain: removes the ripple carry from the critical path.
+4. **Splitting the 8Ã8 multiply** into two parallel 4Ã8 chunks (`aÂ·w = q0 + (q1<<4)`) combined with CSA+single-CPA accumulate (opt14) â best overall.
+
+### What Didn't Work / Regressions
+- **Unsigned-multiply trick** (`opt2.v`): mathematically wrong â signed and unsigned products agree only mod 2Â¹â¶, not in the low 16 bits with sign extension. Also hit Verilator `ZEROREPL`/`PORTSHORT` lint errors from zero-width replications.
+- **Full carry-save through the output deskew** (`opt10/16.v`): doubling deskew registers (sum+carry vectors) cost more area than the delay it saved.
+- **Hand-written Wallace-tree multiplier** (`opt12.v`) and **CSA-tree product** (`opt15.v`): more area, no ADP gain vs. Yosys's default multiplier.
+- **Custom balanced-tree chunk multipliers** (`opt17.v`): promising direction but had a **sign bug** (weight `w` must be sign-extended to 9 bits before the AND terms; treating `w` as unsigned corrupts chunk q1). Never fully debugged before the step limit.
+- `target_delay` changes had **zero effect** on the mapped netlist.
+
+### Lessons Learned
+1. **Width narrowing and retiming are the highest-leverage, lowest-risk moves** for systolic arrays â do these first.
+2. **Every redesign needs an immediate evaluation**; several "obvious" improvements (CSA through deskew) regressed.
+3. **Verify arithmetic identities numerically before committing RTL.** Two failures (unsigned multiply, unsigned-weight chunks) would have been caught by a 20-line Python check *before* burning evaluation steps.
+4. Watch **Verilog-2001 pitfalls**: zero-width replications, bit-selects inside concatenations need braces, and output ports driven by both `assign` and `always`.
+5. **Next steps**: fix `opt17.v`'s chunk sign handling (9-bit sign-extended `w` â partially done, still failing at line 172), or explore registering the activation *before* the multiply to further shorten the product path. `opt14.v` remains the safe best.

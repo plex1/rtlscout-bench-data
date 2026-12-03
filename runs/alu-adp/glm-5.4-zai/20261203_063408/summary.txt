@@ -1,0 +1,23 @@
+## Summary
+
+**Final result: PASS, cost 619,987 area_delay_product** (baseline starting_point: 645,629 → ~4% improvement). Files: `design.sv` (main ALU), `submodules.sv` (popcnt, ff_one, serial divider, prefix adder — included from `design.sv` via `` `include ``).
+
+### 1. Approaches tried
+- **Baseline probe**: compiled `starting_point.sv` directly as `design.sv` to establish the reference cost (645,629; delay 1462 ps, area 441.5) — this was essential for knowing whether restructuring helped at all.
+- **Hand-written re-implementation** (`design.sv`): rewrote the ALU with opcode-bit decoding (`op[6:3]==4'b0011` for the adder family, `op[6:2]==5'b01100` for div), merged the comparison/mux structures, and kept the upstream popcnt/ff_one/divider submodules verbatim in `submodules.sv`.
+- **Explicit Sklansky prefix adders** (`alu_pfx_add` in `submodules.sv`) replacing Yosys's inferred ripple adders for the 37-bit segmented adder and the 32-bit rounding adder — this was the single most useful change (delay 1462→1391 ps, small area cost).
+- **`target_delay` sweep**: confirmed the flow reports the same delay/area for 500 vs 1450 ps constraints, so the RTL structure — not the constraint — is the lever.
+
+### 2. What had the most impact
+- Prefix (carry-lookahead) adders instead of `+` for the two big adds: −24 ps delay at essentially no area penalty.
+- Cleaning up the result mux / decode so fewer deep decoded control terms feed the final 32-bit mux.
+
+### 3. What didn't work / caused regressions
+- **Rewriting the comparator as one 32-bit comparator + lane flags**: +15k cost (620k → 654k). The upstream byte-tree (`is_equal_vec`/`is_greater_vec` with mode muxing) synthesizes smaller; reverted.
+- **"Simplifying" the divider's `ABComp_S`** to `(A>=B)`: logically wrong — `CompInv_SP` selects between `>=` and `>` semantics depending on sign; caused 1000 failures and was reverted in the same session.
+- Several correctness traps found by evaluation and fixed: `clb_result` must be a **6-bit** wrap (`ff1_result - 6'd1` = 63 when no one found) because it feeds `div_shift` (63+1 = 0 → 1-cycle divide); `operand_a_neg_rev` must be `~a[31-k]`; 1-bit nets cannot be used as `case` items; the 37-bit segmented adder's bit 36 is the sum MSB, not carry-out.
+
+### 4. Lessons / next time
+- Budget more steps for **measurement-driven iteration**: the biggest remaining lever is the ~50-level critical path from `operator_i` through decode → adder → shifter → result mux (1391 ps). A dedicated carry-select or 4×8-bit lane adder with explicit carry-in muxes, plus moving the `div_valid ? div_shift : b` mux off the main shifter, are the most promising untried ideas.
+- Try each structural change as an **isolated edit + immediate evaluation** — several "obvious" simplifications were subtly wrong, and the equivalence contract (exact divider cycle counts) makes semantic shortcuts dangerous.
+- Don't spend steps on `target_delay` sweeps beyond 2–3 points; it barely moved the result here.

@@ -1,0 +1,38 @@
+## Summary
+
+### 1. Approaches tried
+
+**Baseline** (`starting_point.sv`, cost 645,630): the upstream CV32E40P ALU with a 57-way `unique case` result mux.
+
+**v1.sv** (cost 618,498, PASS): restructured the opcode decode into a one-hot vector (`oh[56:0]`) and replaced the priority-case result mux with a parallel AND-OR structure. Also consolidated the bit-count result mux and clipped redundant group-select logic.
+
+**v2.sv** (cost **579,672**, PASS — **best design, carried over as `v2.sv`**): v1 plus three optimizations:
+- **Truncated barrel shifters**: replaced the three full 64-bit barrel shifters (32-bit funnel ×1, 32-bit ×2, 16-bit ×4) with width-truncated funnels that carry only the bits that survive to the output (e.g. 64→47→39→35→33→32 for the 32-bit funnel). This cut ~40% of the shifter mux area with identical timing behaviour.
+- **Trimmed shift-amount muxing**: only the shift-amount bits actually consumed by each funnel are muxed (div_shift/operand_b/bmask_b/clpx_shift), instead of full 32-bit muxes feeding unused lanes.
+- **Cheaper divider comparator**: folded the divider's 32-bit unsigned comparator into the existing subtractor's borrow/zero flags (`ABComp_S` derived from `AddOut_D[32]` and a zero-check), removing a dedicated 32-bit comparator from the serial divider.
+
+**v3.sv** (incomplete, FAILING — do not use as-is): attempted raw-bit opcode decode (2–3 levels instead of the one-hot decoder) with the shift/reverse/bit-manip muxes folded directly into the result AND-OR terms. This is the most promising direction for further delay reduction, but it still has decode bugs.
+
+### 2. Most impactful optimizations
+
+| Optimization | Saving |
+|---|---|
+| One-hot decode + AND-OR result mux (v1) | 27k (4.2%) |
+| Truncated barrel shifters + trimmed amount muxes (v2) | 39k (6.3%) |
+| Divider comparator folded into subtractor (v2) | included above |
+
+The truncated funnels were the single biggest win: they remove ~190 mux2 equivalents from the shifter with zero behavioural change, and the shifter sits on the critical path.
+
+### 3. What didn't work / regressions
+
+- **`target_delay` sweep**: no help. 300 ps gave the same result as 500 ps (both deeply violated, so synthesis didn't re-map); 1600 ps *increased* cost to 643,826 (looser mapping → larger cells, worse delay).
+- **v3 raw-bit decode**: repeatedly broke correctness. Bugs found and fixed along the way: `d_bset`/`d_bclr` collided with XOR (0x2f); ROR's `{a,a}` decode was wrong; the 16-bit-mode `cmp_signed` lane pattern is `4'b1010` (bytes 3 **and 1** carry the lane signs), not what I first wrote; the signed-op group must exclude LTU/LEU/GTU/GEU (op[0]==1); `d_gt`/`d_le` overlapped EQ/NE. It still fails on GTS (op=0x08) at the end of the session.
+- During v2 bring-up, three bugs cost several evaluation cycles: a mis-indexed funnel stage (`w64[62:16]` is correct, `w64[63:17]` is not), the arithmetic-shift select for the adder family keys off `~op[1]` (not `~op[2]`), and I briefly dropped the MIN/MAX term from the result mux.
+
+### 4. Lessons learned
+
+- **Evaluate after every single edit.** Several v2/v3 bugs were only found because the next evaluation caught them; batching edits made the failing edit ambiguous.
+- **The AND-OR result mux and truncated funnels are proven, safe wins** — keep them in any future version.
+- **Decode overlaps are the main risk** of raw-bit decoding. Next time I would write the decode as a table of exact 7-bit equalities (like the one-hot `case` but with 7-input AND gates, which Yosys packs well), and *enumerate the 57 opcodes in a comment next to each term* to catch overlaps by inspection before evaluating.
+- **The critical path is decode → shift-amount mux → barrel shifter → result AND-OR**, starting at `operator_i`. The remaining lever is to keep operator_i off the shifter's select path (it is only needed for the shift-amount *source* choice, which could be pre-muxed per source and selected once).
+- Budget note: 60 steps is tight for this design; I spent ~15 steps on v3 debug at the end. A safer plan is to lock in the best passing design (v2) early — which was done — and make each subsequent experiment a single focused change.

@@ -1,0 +1,22 @@
+## Summary
+
+### 1. Approaches tried
+- **Baseline evaluation** of `starting_point.sv` (upstream CV32E40P ALU): PASS, cost 645,629 (delay 1462ps, area 441.5).
+- **Restructured rewrite** (`design.sv`): re-derived the ALU from the spec with per-lane muxing folded into shared datapaths, keeping the divider handshake identical.
+- **Cost-reduction edits** on the working rewrite (bmask decode, divider comparator, opcode decode experiments).
+- **target_delay sweep**: 2000ps gave 722k (worse — delay grew more than area shrank); default 500ps was best.
+
+### 2. What had the most impact
+- **Divider comparator sharing** (biggest win, 649k → **578k**): in `cv32e40p_alu_div`, replaced the standalone 32-bit `AReg == BReg` / `AReg > BReg` comparator with flags recovered from the existing subtraction adder. The adder was widened to 33 bits so the borrow (carry-out) and zero-flag give `AReg >= BReg` and `AReg == BReg` for free, then ANDed with the existing `(|AReg | OpBIsZero)` term. Key correctness detail: for `CompInv` (A ≤ B) the condition is `~carry | zero`, and the carry-in constant must be a proper 33-bit `+1` (my first two attempts had `~zero|~carry` and a 33-ones constant — both wrong).
+- **bmask construction** (645k → 649k, small win): replaced the double variable shift `(~(0xFFFFFFFE << bmask_a)) << bmask_b` with `(0xFFFFFFFF << bmask_b) & ~(0xFFFFFFFF << top)` where `top = a+b+1` via a 6-bit adder — removes one barrel-shifter level from the critical path.
+
+### 3. What didn't work / caused regressions
+- **Bit-sliced add-family decode** (`op[6:3]==0011`, sub=op[0], round=op[2], signed=~op[1]): logically correct but cost rose to 628k — the explicit equality decoders apparently let Yosys share decode logic better; **reverted** (design.sv currently holds the reverted, best 578k version).
+- **Relaxing target_delay to 2000ps**: cost worsened to 722k.
+- Several intermediate functional bugs during the rewrite (fixed): missing per-lane normalization shift for the adder family, rounding constant needed only for `*R` variants, divider's left-shift path feeding `OpB_DI`, and the `cmp_signed` decode (must be an opcode `unique case`, not a group OR — LTS/GTS/LES etc. need signed byte compares).
+
+### 4. Lessons learned
+- The divider's redundant comparator was the single largest area/delay item; sharing subtraction flags is a high-leverage pattern for restoring ALUs.
+- Decode structure matters counter-intuitively: explicit per-opcode `==` compares synthesized smaller than clever bit-slicing — always measure, don't assume.
+- Intermediate rewrite bugs (subrot, lane carries, `is_clpx` shift amounts) show this datapath needs the full testbench after every edit; the 1M-check testbench catches everything quickly.
+- Next steps I'd try: share the 8/16-bit lane-compare logic with the min/max adder, move the shuffle byte muxes to a single 4:1 structure, and re-test the bit-sliced decode with `unique case` hints or one-hot attribute.
