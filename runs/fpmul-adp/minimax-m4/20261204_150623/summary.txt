@@ -1,0 +1,36 @@
+## Summary
+
+**Final result: PASS (18,874,371/18,874,371 checks), ADP = 90,417.5** (area 88.73, delay 1018.97 ps) — a **38% improvement** over the 145,429 baseline in `starting_point.v`.
+
+### 1. Approaches tried
+
+| Design | ADP | Notes |
+|---|---|---|
+| `starting_point.v` | 145,429 | baseline (area 108.7, delay 1338) |
+| `d2.v` | 108,445 | first correct restructure — **the big win** |
+| `d10.v` / `d12.v` / `d14.v` | **90,417** | best; identical cost, structurally equivalent |
+| `d15.v` | not evaluated | OR-folded `esum` variant, last step |
+
+`d2.v` → `d10.v` was the second big step; `d10/d12/d14` are equivalent variants (Yosys pruned the "narrowed" shifter in `d12` to the same netlist).
+
+### 2. Optimizations with the most impact
+
+- **Replacing the 22-bit leading-zero count on the product with operand-side LZCs** (~-36% ADP). The product's leading-one position is `p = 20 - (lza+lzb) + delta` with `delta = prod[21-L]` — one late AND-OR instead of a 22-bit priority encoder. This removed an entire logic stage *after* the multiplier, and made the shift amount `R = nrm ? 10-L : 26-esum` available **early**, in parallel with the multiply.
+- **Early regime decision** (`nrm <=> esum-L >= 16`): the normal/subnormal choice is known from early signals, so `delta` only costs a 1-bit mux at the end instead of a full re-shift.
+- **Sticky from an early thermometer mask** (`msk[g] = R > g+1`, then `|(prod & msk)`) instead of the serial `below[k] = |prod[k:0]` chain in the baseline.
+- **Exponent precomputation + late mux** (`ex0/ex1/ex2` for the 4 (delta, carry) combos) and a **parallel-prefix incrementer** for the rounding increment.
+
+### 3. What didn't work / regressions
+
+- **Narrowing the barrel shifter** (`d11.v`, and the "keep only bits that can reach the window" idea in `d3/d4`): broke correctness (bits below the window feed the guard), and when fixed properly (`d12`) Yosys produced the *identical* netlist — no gain.
+- **`target_delay` sweeping**: `300`/`500`/`800` gave byte-identical results; `2000` gave smaller area (86.9) but longer delay (1159) → worse ADP (100,716). The flow evidently doesn't re-map for timing, so only RTL structure matters.
+- **Using the sum `esum+L>=16` instead of the difference** for the regime — a logic bug costing several iterations.
+
+### 4. Lessons learned
+
+- **Derive the math before writing RTL.** Most of my wasted steps came from sign/offset slips in the exponent algebra (25 vs 26, `delta = prod[20-L]` vs `prod[21-L]`, `sub` derived from the post-delta exponent vs the pre-delta regime). The correct closed forms are: `units = prod·2^(esum-26)`, `delta = prod[21-L]`, `e = esum-L-15+delta+carry`, `R = nrm ? 10-L+delta : 26-esum`, with `nrm <=> esum-L >= 16`.
+- **A Verilator pitfall:** `{rup & q4[9:0], rup}` evaluated to the wrong value; `rup ? {q4[9:0],1'b1} : 11'd0` fixed it. Avoid `&` inside concatenations with mixed operand widths.
+- **`$display` in `always @(a or b)` samples stale values** — use `#1` before printing, otherwise the debug output is misleading.
+- **Verify variants cheaply** — each full evaluation costs one step out of 60, so a single hand-verified golden case beats trial-and-error.
+
+If I had more steps, the remaining candidates would be: an explicit carry-save partial-product tree (replacing the behavioural `*`), folding the sticky OR-reduction into the barrel stages, and removing the `eaz` NOR5 (93 ps, first gate on the critical path) from the `esum`/`ma` cone.

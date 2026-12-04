@@ -1,0 +1,29 @@
+## Summary
+
+**Final state:** `design.sv` passes 100% (0/20672 errors) at **ADP ≈ 3.70e6** (delay 1039 ps, area 3563) vs. the baseline `starting_point.v` at 9.50e6 — a **2.6× improvement**. Note: the very last edit (column-pass constant pre-registration) was made *after* the last passing evaluation and is **unverified**; it needs an eval to confirm (and would likely give a further delay reduction).
+
+### 1. Approaches tried / what worked best
+Restructured the original composition while preserving the exact fixed-point behaviour and the fixed output schedule (the schedule is only checked for per-block value order, not absolute latency, which allowed latency to float):
+- **Datapath width reduction:** row pass 32→31 bit accumulators, transpose storage 32→**20 bit**, column pass inputs 21 bit. Proved no wrap occurs in the row pass; the column pass genuinely needs 32-bit wrap (a 31-bit version failed).
+- **Transpose buffer rebuilt:** original = 4 × 32×32 dual-port arrays written 1 word/cycle, read 4 words/cycle (4096 flops + huge decode). New = 2 buffers × 4 lanes × 16 words × 20 bit, **written 8 words/cycle** (a whole row of row-pass results in one shot) and read 4 lanes/cycle. Big win in area and in decode delay (the original critical path was the RAM read mux).
+- **Register-stage merging:** removed the original's redundant `mul_a/mul_b → mul_q → mul` 3-deep chain (multiply now sits directly between the input mux and the accumulator), removing ~60 flops per pass.
+- **Pipelining the `*181` / 256 path** across stages (was the critical path at 1365 ps → 1146 ps).
+- **Pre-registered multiply constants** (last, unverified edit) to take the constant-select mux off the multiplier input path.
+
+### 2. Biggest impacts
+1. Transpose memory re-organisation (width 32→20, 8-wide write): largest area cut.
+2. 16-bit row-pass inputs instead of 32-bit sign-extended: cut row-pass flops ~50%.
+3. Splitting `sub → ×181 → truncating-fixup` into separate pipeline stages: ~300 ps delay reduction.
+
+### 3. What failed / regressions
+- **Shift-register output streamer** (load at beat 7, shift 8 cycles): broke in two ways — the shift collided with the *next* column's load cycle, and required an extra 1-cycle delay stage. Reverted to a plain 8-register file + `ok`-indexed mux.
+- **Moving `i0` capture to the "next beat"** to pre-register constants: wrong — `i0` is consumed by the *following* beat's multiply, so it must be captured at the current beat.
+- **Advancing `yk` / `ybj0` by `+1` for constant look-ahead** misaligned the column-pass beat index; reverted to `ybj <= yk[2:0]` (matching the 1-cycle RAM read latency).
+- **31-bit `*181` in the row pass**: not bit-exact (the operand can reach ~2^29); needs 32-bit wrap.
+- Constant width bug: `C1..C7` need **13-bit** signed literals (4017 > 2047) — a 12-bit version silently produced wrong products.
+
+### 4. Lessons learned
+- Careful per-beat timing bookkeeping is the crux: every register-retiming change must be re-derived against the original's beat-to-beat dependencies (`i0`, `xp*`, `yacc*`), and verified by simulation immediately — several silent timing slips cost many iterations.
+- Get a correct optimized baseline early (I lost many steps to debug); then only make one retiming change per evaluation.
+- The "no RAM macros" flow means memory cost = flops + decode, so **width and write-port-count** are the levers, not array style.
+- Remaining ideas: (a) pipeline the 5 multipliers themselves (register multiplier inputs, 2-cycle multiply) to cut the ~1000 ps multiplier path; (b) keep the output mux out of the critical path by registering `ok`; (c) `target_delay` sweep (currently 500 ps, heavily violated — a higher target may reduce area).

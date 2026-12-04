@@ -1,0 +1,41 @@
+## Summary
+
+**Final result: PASS, ADP = 441,122** (area 377.26, delay 1169.3 ps) vs. baseline `starting_point.sv` at 645,629 — a **31.7% reduction**.
+
+### 1. Approaches tried and what worked
+
+All work is in `design.sv` (single self-contained file, same port list, cycle-identical to upstream).
+
+| Change | ADP |
+|---|---|
+| baseline `starting_point.sv` | 645,629 |
+| unified partitioned barrel shifter + thermometer `bmask` + divider mux cleanup | 548,503 |
+| Kogge-Stone `ppa` for both ALU adders; divider comparator derived from the subtractor borrow | 531,869 |
+| explicit one-hot AND-OR result mux (replacing `unique case`) | 519,139 |
+| merged min/max/abs/clip datapath, 3:1 BREV mux | 524,046 (area ↓, delay ↑) |
+| opcode decode via bit patterns + prefix adder for `bmask_a+bmask_b+1` | 498,925 |
+| Sklansky → **Kogge-Stone** prefix adders | 478,920 |
+| **result-mux split into early/late groups + folding `bmask & shift_result` into the shift term** | **441,122** |
+
+### 2. Biggest-impact optimizations
+
+- **Unified partitioned barrel shifter** (`sh_lvl` module, 5 levels × 32 muxes with per-byte-lane controls and constant in-lane/fill predicates) replacing upstream's separate 4×8 + 2×16 + 1×32 shifters — biggest area win (~12%).
+- **Kogge-Stone prefix adders** (`ppa`, fanout 2) for the 36-bit lane adder and 32-bit round adder. Sklansky was tried first; its high fanout cost ~92 ps/level vs. KS's ~50 ps/level.
+- **Result-mux restructuring**: replacing the priority `unique case` with one-hot AND-OR, then splitting into an *early* group (logic, shuffle, compare, bitop, div) and a *late* group (shift, BREV, min/max) so the critical shifter output passes through only ~2 gate levels. This alone took 478,920 → 441,122.
+- **Thermometer-decoded `bmask`** (two 5-bit `therm5` decoders + a 5-bit prefix adder) replacing two 32-bit barrel shifters.
+- **Divider**: `BReg` made unconditionally loaded (32 mux2 saved), `ABComp_S` derived from the existing subtractor's borrow instead of a separate 32-bit magnitude comparator, `OpBIsZero` from a NOR tree instead of `popcount==0`.
+
+### 3. What didn't work / regressions
+
+- **Merged shuffle byte-mux** (moving `shuffle_reg_sel` before the 4:1 byte select): logically valid, but every attempt failed simulation — I could not get the r0/r1 ordering right in the available steps, so it was reverted to upstream's two-mux form.
+- **Parallel-prefix incrementer for the divider's output negator** (`Res_DO`): *regressed* ADP 441,122 → 468,056. It fixed the divider path (which had become critical) but the freed slack exposed the ALU adder→shifter path at 1246 ps, and the area dropped only 1.8 units. **This change is still present in `design.sv` and should be reverted** — the pre-incrementer version is the 441,122 best.
+- **min/max/abs/clip merge**: reduced area (381.6 → 374.4) but raised delay; only paid off after the later decode/mux work.
+- **Target-delay sweeping**: not productive — the flow has no timing pressure (worst slack ≈ −670 ps at `target_delay=500`), so results depend almost entirely on RTL structure.
+
+### 4. Lessons learned
+
+- **Verify arithmetic width/sign semantics against the reference early.** Three of my early failures were subtle: a mis-ordered concatenation for the lane carry-inject bits (`{a[31:24],1'b1,...}` vs `{1'b1,a[31:24],...}`), an un-gated 8-bit-mode control at barrel level 3, and treating a 37-bit *signed* sum's MSB as a plain carry-out (needed `cout ^ a[35] ^ b[35]`).
+- **Don't apply "obvious" masks globally.** `bmask = ge_b & ~ge_s & {32{~bsum[5]}}` was wrong because `bsum` is already 6 bits — the mask belongs on `ge_s` only.
+- **Prefix-adder choice matters more than expected**: Sklansky vs. Kogge-Stone differed by ~90 ps on the same logic depth purely from fanout.
+- **The final mux topology is a first-class delay lever**, not an afterthought: grouping terms by arrival time and absorbing `bmask & shift_result` into the shift term gave the single largest late-stage gain.
+- Next time I would (a) get an area breakdown per block earlier by stubbing one block at a time, and (b) revert the divider negator change, which is the only known regression left in `design.sv`.

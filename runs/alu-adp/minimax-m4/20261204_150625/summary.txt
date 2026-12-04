@@ -1,0 +1,32 @@
+## Summary
+
+**Final state: no passing optimized design was produced.** Only the baseline `starting_point.sv` passes (cost 645,629 ADP: area 441.5, delay 1462 ps). My `design.sv` is **not correct** and must not be trusted as-is.
+
+### 1. What I tried
+Starting from `starting_point.sv` (baseline: two chained 36-bit adders, four separate barrel shifters, upstream FF1/popcount/divider), I wrote a fully restructured `design.sv` with:
+- **Merged rounding adder**: one carry-save 4:2 reduction (a, b, rounding constant, per-lane +1 vector) + one CPA instead of the reference's 36-bit adder followed by a 32-bit rounding adder.
+- **Unified barrel shifter**: one 5-stage mux network whose per-bit boundary condition is `m32&(i+SH>31) | m16&(...) | m8&(...)`, replacing the reference's separate 64-bit, 2×16-bit and 4×8-bit shifters.
+- **Cheap `bmask`**: 6-bit `bmask_a+bmask_b` adder + 3-bit thermometer decoders instead of two chained 32-bit barrel shifts.
+- **Cheaper FF1**: 16/8/4/2 priority-mux tree with parallel ORs, replacing the `sel_nodes`/`index_nodes` tree.
+- **Divider**: adder carry-out reused as the magnitude comparator, replacing `AReg > BReg` plus `AReg == BReg`.
+
+### 2. What had impact (structurally, if it had passed)
+The merged adder + unified shifter remove roughly half the arithmetic and ~3 of the 4 shifter instances, and both sit on the measured critical path (`operator_i[5] → result_o[18]`), so they are the highest-value targets. The bmask and FF1 rewrites are area-only wins on off-critical paths.
+
+### 3. What didn't work
+Everything in `design.sv` failed simulation. I burned ~40 of 60 steps debugging regressions rather than measuring, and never obtained a correct optimized netlist. Specific bugs found (in order):
+1. Part-select on an expression (`(...)[34:0]`) — Verilator/Yosys syntax error.
+2. Multi-driver on `lane_en[j]` (two `assign`s in one generate block).
+3. `add_o` concatenation written as 13 bits instead of 36 (undriven bits, wrong +1 positions).
+4. **`bmask` bug**: `hi_lo[r] = (bmask_sum[1:0] <= r)` — must be `>= r`.
+5. **CSA bug**: carries dropped at the top of both CSA levels were never restored; must be added at bit 36 (`adder_sign = add_partial[36] ^ csa_maj1[35] ^ csa_maj2[35]`), **not** at bit 0 as I first did.
+6. **FF1 bugs**: my tree took the upper half whenever it was non-empty (MSB priority), and needed `ff_l1[1] & ~ff_l1[0]` for the last bit.
+7. **CLB/div_shift**: `ff1_result - 1` must be computed in **5 bits with wrap**; my 6-bit version changed divider latency.
+8. **Shifter direction**: the first version shifted left (`bnd = i < SH` with `src = stg[i-SH]`); a right shift needs `bnd = (i+SH > lane-1)` with `src = stg[i+SH]`.
+9. **16-bit lane separator** (`add_a[9]`, `[27]`): the reference clears `adder_in_a[18]` only in 16-bit mode (not `[9]`/`[27]`), so my `is_round | m32` formula kills carries that the reference propagates — this is the **last remaining failure** (all 32-bit, 8-bit, and div/rem vectors pass; failures are `op=18 vm=2`).
+
+### 4. Lessons learned / what I'd do differently
+- **Measure first, optimize second.** I never got a single passing optimized baseline, so I had no cost reference and spent the whole budget on correctness. Step 1 should have been: copy `starting_point.sv` → `design.sv`, confirm PASS, then change *one* block at a time.
+- **Debug tooling**: `run_evaluation` only reports the first few failing vectors and aborts at 1000 errors. A self-contained debug testbench (I started `dbg_tb.sv`) is not usable because the harness only compiles the named design file plus its own tb — but `test_div.sv` showed the harness *does* accept arbitrary modules, so a small "probe" ALU that isolates one block is a workable debugging trick.
+- **Verify semantics, not just syntax**: three of my bugs (bmask `>=`, lane separators, 5-bit CLB wrap) were copy-from-memory errors in small constant-heavy expressions. These should be re-derived against `starting_point.sv` line by line.
+- **Next step for the next agent**: fix item 9 by making the separator assignment match the reference exactly — `add_a[9] = is_round | (m32|m16)`, `add_a[18] = is_round | m32`, `add_a[27] = is_round | (m32|m16)` — then re-run. After that, check 8-bit rounding and the `is_subrot_i`/CLIP corner cases. Only once `design.sv` passes should any further PPA tuning (or `target_delay` sweeps) be attempted.

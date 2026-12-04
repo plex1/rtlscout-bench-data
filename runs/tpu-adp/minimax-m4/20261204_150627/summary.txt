@@ -1,0 +1,42 @@
+## Summary
+
+**Final result:** `design.v` — PASS, 0/6782 errors, **ADP 2.692e6** (area 4731, delay 569 ps) vs. the starting point's 4.624e6 (**42% better**).
+
+### 1. Approaches tried
+
+| Design | Approach | Result |
+|---|---|---|
+| `starting_point.v` | Baseline logikbench RTL | PASS, 4.62e6 |
+| `v1_systolic.v` | Systolic, 63 shared activation regs, 16–19-bit accumulators, no datapath resets | PASS, 3.18e6 |
+| `v2_parallel.v`, `v3_bc.v`…`v7_bc.v` | "Broadcast" architecture — delay the 8-bit A row 15 cycles, compute C=A·B in one shot per column | FAIL |
+| `v8/v9_systolic_csa.v`, `v11_merged.v` | Explicit Baugh–Wooley + 3:2 compressor tree, then `a*b + psum` | PASS, 3.27e6 / 3.35e6 (regression) |
+| `v10_cg.v` | Latch-based clock gating to remove ~2700 enable muxes | Sim PASS, **PPA FAIL** (gated-clock netlist wouldn't simulate) |
+| `v12`–`v15`, `v17`–`v22` | Carry-save accumulator variants (mostly buggy) | FAIL |
+| **`v16_csacc.v` = `design.v`** | **Carry-save accumulation, single CPA at array output** | **PASS, 2.69e6** |
+
+### 2. Optimizations with the most impact
+
+1. **Carry-save accumulation (−15% ADP, 3.18e6 → 2.69e6).** Each PE stores the running partial sum as a `(sum, carry)` pair in **19-bit modular arithmetic** and reduces 11 vectors (8 signed partial products + the `a[7]` sign correction + the incoming pair) to 2 with **9 3:2 compressors in 5 levels**. The only carry-propagate adder sits at the bottom row. Delay dropped 792 → 569 ps; area rose 4017 → 4731 but the product improved.
+2. **Shared activation chains (−35% vs. baseline).** 63 × 8-bit registers serve both input skew and the west→east hop (77 in the original).
+3. **Narrow accumulators.** Row *i* needs only 16+clog2(i+1) bits (the true sum fits in 19 signed bits: 8·128² < 2¹⁸).
+4. **Removed all datapath resets.** Everything is flushed by the zeros injected while `a_valid` is low; only the 15-bit valid pipeline is reset.
+
+### 3. What didn't work
+
+- **Broadcast / flat architecture.** Fundamentally *not* cycle-exact: the original pairs weight `B[i][j]` with activation `A[m][i]` at cycle `τ+i+j`, so a weight reload mid-drain mixes new weights with old activations. Delaying weights per column instead would cost ~1792 flops, worse than the 532-flop de-skew. Reverted to systolic.
+- **Explicit CSA/Booth trees for a plain multiply-accumulate.** Yosys's own `a*b + p` was already as good — every hand-built tree regressed.
+- **Clock gating.** Netlist simulation of the gated clock failed PPA extraction; too risky without a proper ICG cell.
+- **Narrowing the carry-save pair per row** (`v17`): sign-extending a *redundant* pair is mathematically invalid — only `s+c` is a number, so it must be done in uniform modular arithmetic.
+- **`target_delay` sweeping:** 300 ps and 500 ps gave identical results; 1500 ps was worse (3.51e6). The flow area-optimizes when timing is unreachable, so RTL structure was the only real lever.
+
+### 4. Lessons learned
+
+- **Verify arithmetic identities before trusting them.** Most failures were my own algebra: `LP_p = 15 − S + p` (not `13 + S − p`), the exact `+2⁷` sign correction for `a[7]`, and the modular-vs-sign-extension subtlety. Several "architecture bugs" were arithmetic bugs.
+- **Derive cycle timing from first principles** (register availability cycle = capture cycle + 1) rather than guessing — one off-by-one cost 5 evaluation steps.
+- **Don't fight the synthesizer** on things it already does well (multiplier trees, adders); attack *register count* and *carry propagation*.
+- **Keep a known-good checkpoint.** The best result was found at step 47; everything after it regressed. I should have stopped exploring immediately and spent the remaining steps trying targeted delay reduction on the winner (e.g. entering `ps_in`/`pc_in` at the last tree level only, since they arrive later than the partial products).
+
+### Files worth keeping
+- **`design.v`** — final best (2.69e6). Identical logic to `v16_csacc.v`.
+- `v1_systolic.v` — clean, correct non-carry-save fallback (3.18e6), useful if the carry-save version ever needs to be re-verified.
+- `v22_csacc_r0b.v` — near-miss: correct idea (row 0 needs only a 9→2 tree) with a compressor double-use bug. Fixing `c3`/`c4` bookkeeping there would likely give a further ~3% area win.

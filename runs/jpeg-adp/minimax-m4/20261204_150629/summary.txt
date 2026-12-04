@@ -1,0 +1,24 @@
+## Summary
+
+**Final result:** `starting_point.v` (original core_jpeg RTL + one optimization) — PASS, area_delay_product = 9.341e6 (from 9.497e6 baseline), area 4274 → 4124, delay 2222 → 2265 ps.
+
+### 1. Approaches tried
+- **Baseline:** unmodified `starting_point.v` (original row pass → 4×32×32 transpose RAMs → column pass). PASS, 9.497e6.
+- **Full rewrite (`v1.v`):** a parameterized `idct1d` (5 time-shared *constant* multipliers instead of 5 full 32×32 variable multipliers, 20-bit x-pass output, `div181()` implemented as shift-add with sign-based rounding instead of `/256`), a reworked `idct_transpose` (32-wide address computed by a closed-form expression instead of the +/-8/+1 case statement), and a corrected output valid/ptr timing. **Never reached correctness** — 5 successive evaluations, all failing (19.9k–20.6k of 20.6k checks wrong).
+- **Isolation attempts:** `dbg.v` (side-by-side reference vs. DUT harness) and `v2.v` (x-pass only wrapped in the top interface) were written to bisect which stage was wrong, but ran out of steps before being used.
+
+### 2. Optimization with the most impact
+- **Narrowing the transpose RAMs to 20 bits** (with sign-extension on read). The x-pass output magnitude is bounded (~3.5e5 < 2^19), so the upper 12 bits of each of the 128 words were pure sign extension. This cut ~150 area units (~3.5%) at essentially neutral delay. This is the only change that survived into the final design.
+
+### 3. What didn't work / regressions
+- Every rewrite attempt failed. Three distinct bug classes were found and fixed along the way, each of which looked like "the last one":
+  1. **Pipeline alignment:** adding a register stage after the multiplier required shifting the control index (`idx2`→`idx3`, `idx3`→`idx4`) *and* the valid chain depth (7 bits, not 6/10) — several evaluations were burned discovering each of these independently.
+  2. **Transpose read address:** the original's incremental `rd_addr_q` update (`-8/+8/+1` per beat, set to 8 in SETUP) is a *registered* pre-advance; my closed-form attempts (`{n[0]^n[2], n[5:3]}`, with and without the +1 pre-advance, with a lane-parity term) were all off by one beat.
+  3. **x-pass output index:** the row pass must emit the plain row-major `ptr_q`; only the column pass applies the `{k[2:0],k[5:3]}` permutation. This was the last bug fixed and the failure count was still ~20k afterwards.
+- Adding pipeline registers to shorten the multiplier path also *increased* area (5×32-bit product registers per pass) without addressing the real critical path.
+
+### 4. Lessons / what to do next
+- **The critical path is not arithmetic.** In both the baseline and the optimized run, the worst path is `u_transpose.rd_addr_q → 32:1 read mux → ram_read1_q`, dominated by a 1446–1502 ps flop-to-Q on a high-fanout net plus the read mux. Delay here is a *fanout/buffering* problem of the 32×32 register-file read decode, so narrowing the stored width helps area but barely touches delay. Next steps should target this directly: pre-register/decoded read address (one-hot or duplicated flops), or register the address *before* the mux tree.
+- **Verify incrementally, one stage at a time.** The right order would have been: (a) get `idct1d` alone bit-exact against the reference (there is a sibling `jpeg_idct_x_*` benchmark for exactly this), (b) then swap in the transpose, (c) then assemble. Instead I changed the arithmetic, the transpose addressing, and the output timing simultaneously, which made every failure ambiguous and cost ~6 evaluations.
+- **The zero-block and single-DC test vectors are the fastest oracle.** An all-zero input block should produce all-zero output; the observed small non-zero values (`ffffeb69`, `1696`) immediately signalled a schedule/alignment bug rather than an arithmetic one. Use those first.
+- Yosys does not optimize a behavioral 32×32 multiply by a muxed constant into per-constant shift-add networks, and it does not infer RAM macros — so the 5 variable multipliers and 4×32×32 register arrays are the area budget. Replacing the multipliers with 7 fixed shift-add constant networks (each driven by a mux on the operand) is the largest remaining area lever, but it must be validated in isolation first.

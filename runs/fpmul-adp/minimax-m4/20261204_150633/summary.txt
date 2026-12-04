@@ -1,0 +1,43 @@
+## Summary
+
+**Final result:** `d20.v` — 100% correct (0/18,874,371 failures), ADP **97,413** vs. the starting point's **145,429** (a 33% reduction: area 108.7 → 89.3, delay 1338 → 1091 ps).
+
+### 1. Approaches tried
+
+The winning architecture (in `d20.v`, also `d14.v`/`d17.v`/`d18.v` as intermediate steps) has four pillars:
+
+- **Pre-normalize subnormal inputs** (10-bit LZC + small left shifter) so the 11×11 product's leading one is always in bit 21 or 20. This eliminates the general 22-bit LZC, the bidirectional output shifter, and both 5-bit signed shift-amount adders.
+- **A single unified output barrel shifter** handling both the 1-bit product normalization and the subnormal-output right shift, with `amt = nz + clamp(16 − esum − nz, 0, 12)` computed from the early exponent sum so the late product MSB only drives a 4-bit incrementer + mux.
+- **Parallel sticky bit**: `sticky = |P[amt+8:0]` built from a thermometer mask on the *raw* product, evaluated concurrently with the barrel shifter instead of after it.
+- **Precomputed 4-way exponent mux**: all four `{rounding-carry, product-MSB}` exponent results (including overflow/underflow) come from the early exponent sum; late signals only steer a 4:1 mux. Rounding itself is a carry-select increment with a parallel-prefix carry chain.
+
+### 2. Most impactful optimizations
+
+| Change | ADP |
+|---|---|
+| `starting_point.v` baseline | 145,429 |
+| Pre-normalized inputs + unified shifter (`d2.v`) | 108,635 |
+| 4-way precomputed exponent mux (`d5.v`, `d7.v`) | 104,388 |
+| Parallel thermometer-mask sticky (`d14.v`) | 101,028 |
+| Faster input normalizer — split on `fa[9:2]==0` (`d18.v`) | 97,965 |
+| Tree-structured sticky reduction (`d20.v`) | **97,413** |
+
+The two biggest wins were architectural: (a) replacing the 22-bit product LZC + bidirectional shifter with input pre-normalization, and (b) moving the sticky computation off the post-shifter path.
+
+### 3. What didn't work (regressions)
+
+- **Merged input normalization into the output shifter** (`d3.v`, 134,490): the bidirectional barrel shifter cost more than the extra delay it removed from the multiplier.
+- **Split/carry-select multiplier** (`d6.v`, 127,605) and **explicit partial-product sum** (`d11.v`, 111,714): both worse than Yosys's default `$mul` mapping — Yosys's array multiplier is already a decent compressor tree, and hand-written alternatives add mux/XOR overhead.
+- **Dual parallel barrel shifters with late `nz` select** (`d15.v`, 106,934): ~11% area increase outweighed the ~30 ps delay gain.
+- **L/M early-termination rounding** (`d9.v`): functionally wrong *and* no depth benefit — the direct prefix-AND incrementer is already optimal.
+- **Tree/priority-split LZC variants** (`d4.v`, `d8.v`, `d10.v`): all worse than a plain priority `if` chain. Surprising but consistent.
+- **Precomputed per-case overflow/kill flags** (`d12.v`, `d16.v`): slightly worse than the simpler `ovf = ge31 | (nz & ge30)` form.
+- **target_delay**: 100 ps and 500 ps gave identical results; 2000 ps gave a 12% *worse* ADP (area −2.8%, delay +14.5%). Keep the default.
+
+### 4. Lessons learned
+
+- **Correctness must be verified by model, not by inspection.** `d13.v` burned 4 steps on a normalizer bug (`lza` encoded 12/13 instead of 8/9; then the `fa[9:2]==0` fallback dropped a bit). A quick Python exhaustive check of the normalizer (`chk.py`, 1023 cases) would have caught both immediately. **Next time: write the Python bit-exact model first and exhaustively check each new sub-block.**
+- **Synthesis noise is ±3–5% ADP** on structurally near-identical RTL. Two variants differing only in gate decomposition gave 101,028 vs. 104,620. Don't over-interpret single results; keep changes that win and revert those that don't, but recognize the noise floor.
+- **Area and delay trade roughly 1:1 in this flow** — the multiplier dominates and its ~500 ps is hard to compress, so structural RTL changes beat timing-constraint tuning.
+- **Precomputation from early signals is the highest-leverage lever**: every time a late signal (`nz`, rounding carry, `amt`) was moved to only *select* among precomputed values, delay dropped. The final design has only ~4 gate levels of late-select logic after the multiplier.
+- The critical path is now roughly: LZC (≈110 ps) → input shifter (≈110 ps) → multiplier (≈500 ps) → barrel shifter (≈180 ps) → sticky/round (≈150 ps) → output mux (≈40 ps). Further gains would need a faster multiplier, which Yosys's techmap resisted.

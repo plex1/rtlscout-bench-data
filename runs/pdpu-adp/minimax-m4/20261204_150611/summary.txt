@@ -1,0 +1,45 @@
+## Summary
+
+### Final result
+**Best passing design: `design_v5.sv` — ADP 779,827** (delay 836.5 ps, area 932.3), a **19.4% improvement** over the `starting_point.v` baseline (968,045; delay 910.2 ps, area 1063.5).
+
+### Approaches tried
+
+**1. Baseline (`starting_point.v`)** — PASS, ADP 968,045. Critical path: pipe2→pipe3, the exponent-max → shift-amount → barrel-shift → two's-complement chain.
+
+**2. Full rewrite from scratch (`design_v1.sv`, `design_v2.sv`)** — never passed. I hand-wrote decoders, encoders, and a self-contained datapath, but burned ~8 steps chasing bit-exactness bugs. Abandoned in favour of keeping reference-exact sub-blocks.
+
+**3. Hybrid: reference blocks + restructured arithmetic (`design_v3.sv`)** — PASS, ADP 877,631. Kept `posit_decoder` / `posit_encoder` / `lzc` / `barrel_shifter` / `comp_tree` / `comparator` verbatim from the reference, and replaced only the arithmetic core:
+- 16× Booth-Wallace 8×8 multipliers → plain 4×4 `*` (operands are only 4-bit normalized mantissas)
+- 17 per-row conditional two's-complement incrementers → **XOR over the full row width + one extra CSA row holding the popcount of the sign bits**
+- Recursive 4:2/3:2 `csa_tree` → 3:2-only `csa_reduce`
+- Separate pipe3 (CSA) and pipe4 (CPA) stages
+
+**4. Hand-written decoder/encoder swap (`design_v4.sv`)** — PASS but **worse** (925,936). Confirmed the reference blocks are already well-synthesized.
+
+**5. Pipeline re-balancing (`design_v4.sv` edits)** — FAIL→worse (988,209). Extra register rank for the XOR'd rows cost more area than the delay it saved.
+
+**6. Split max tree across pipe1 (`design_v5.sv`)** — **PASS, ADP 779,827 — best.** Compute 4 partial maxima (groups of 4 product exponents) in S1, register them, and finish the 5-item combine in S2. This removes two 7-bit signed compare+mux levels from the critical stage.
+
+**7. `design_v6.sv`** — moving the exponent-difference subtract into S3. Did not converge (lint errors from generate-if on genvar, then 396k mismatches); ran out of steps.
+
+### Optimizations with the most impact
+1. **Small multipliers** (4×4 `*` instead of Booth 8×8) — large area cut.
+2. **Popcount-based two's complement** — removed 17 carry chains, replacing them with one extra CSA row.
+3. **Splitting the max-exponent tree across the pipe1 boundary** — the single biggest delay win (1002 ps → 836 ps), because the 5-level signed comparator tree was the critical path in every variant.
+
+### What didn't work / regressions
+- Hand-writing `posit_decoder`/`posit_encoder`/`lzc` — I introduced three separate bugs (encoder `value_before_round` slice, `regime_bits` width, `exp_adjust` off-by-one) and gained nothing in area.
+- Adding a register rank to shorten a stage — area cost exceeded the delay benefit.
+- `target_delay` sweeps were never attempted; worth trying next.
+
+### Lessons learned
+1. **Verify semantics against the oracle before optimizing.** My `design_v1` attempts failed because I assumed 7-bit exponent adds, per-element shift saturation, and "obvious" encoder widths. The real (quirky) rules: the product exponent is a **6-bit** signed add sign-extended into a 7-bit slot; the saturation test in `tb.sv` reads the **flat** `rg_exp_diff` vector at `[s*7+4 +: 3]`, so element `s`'s saturation bleeds in element `s+1`'s bit 0 (element 16 reads 3 bits only). These are artefacts of sv2v lowering, not intent — they must be replicated exactly.
+2. **Establish a passing design early, then optimize incrementally.** `design_v3`/`v5` (reference blocks + new arithmetic) converged in 2–3 steps each; the from-scratch `v1`/`v2` never did.
+3. **Area × delay rewards balanced stages, not minimal logic depth.** The 6-stage→5-stage cut points matter more than the arithmetic style.
+4. **My `p8_dec`/`p16_dec` range-limited decoders were never validated** — they are a plausible further win but must be A/B-tested against the reference decoder on the 2M-vector testbench.
+
+### Next steps if continued
+- Fix `design_v6.sv` (replace generate-if-on-genvar with an explicit `generate if (z==N)` block or split the acc path out, as in `design_v5`).
+- Validate the range-limited `p8_dec`/`p16_dec` from `design_v4.sv` in isolation.
+- Sweep `target_delay` (e.g. 300 / 500 / 800 ps) on `design_v5.sv`.

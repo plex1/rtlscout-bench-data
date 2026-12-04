@@ -1,0 +1,32 @@
+## Summary
+
+**Final result:** PASS (0/1,028,192 failures), best cost **581,951** ADP (area 432.4, delay 1345.7 ps) — a **10% improvement** over the 645,629 baseline.
+
+**Files:** `starting_point.sv` holds the current best design (it is the working file, edited in place). `design_v1.sv`, `check.py` and `tbadd.sv` are throwaway scratch artifacts (a placeholder checkpoint and two aborted debugging aids) and can be deleted.
+
+### 1. Approaches tried and what worked
+- **Baseline**: upstream flattened ALU, 645,629 ADP (area 441.5, delay 1462).
+- **Parallel-prefix (Sklansky) adders** replacing Yosys's default `+`: replaced both the 36-bit lane-partitioned adder and the 32-bit rounding adder. This was the single biggest win → 590,070.
+- **Divider adder/comparator sharing**: `ABComp_S` previously computed a separate 32-bit magnitude comparator alongside the divide-step subtract. I added a 33-bit subtract (`sub_full`) and derived the `>` decision from its borrow, leaving the original `AddOut_D` adder intact. → 581,951.
+- **bmask generation rewrite**: replaced two chained 32-bit barrel shifters (`(~(32'hFFFFFFFE << a)) << b`) with a 6-bit sum plus per-bit range compares. Area dropped ~4 but delay rose ~48, net slightly negative on its own; it was retained only because it is area-cheaper.
+
+### 2. Optimizations with the most impact
+1. Sklansky prefix adders on both adders (~127 ps delay reduction).
+2. Removing the redundant divider comparator (~10 area, ~1.5% ADP).
+3. Correctly recovering the 37th "sign" bit of the lane adder as `co ^ a[35] ^ b[35]` — required for CLIP.
+
+### 3. What didn't work / regressions
+- **Merging the two adders via carry-save (CSA) + one prefix adder.** This was the intended flagship optimization and it failed. The rounding add is a *plain 32-bit* add whose carries deliberately cross lane boundaries, whereas the lane adder inserts forced `1`/`0` separator bits to block carries. A 3:2 compressor cannot reproduce both behaviours, and the CSA's internal carries do not respect the lane-partitioned layout. The fix attempt (disabling the separator bits in round mode) left the design wrong too. Reverted to two separate prefix adders.
+- **`target_delay` sweeps are useless here**: 500 ps vs 1000 ps produced a byte-identical netlist and identical delay/area. RTL structure is the only lever.
+- **Truncating per-lane shift amounts** to fewer bits was a wrong idea (16-bit lanes need 4-bit amounts, 8-bit lanes 3-bit) and was reverted before evaluating.
+- **Unifying the 32/16/8-bit barrel shifters** into one 32-bit shifter: analysed but not implementable by simple amount muxing, because in vector modes each lane has an independent amount, so the stages cannot share select signals. This remains the largest untapped opportunity (~400 mux2 cells across the three shifters).
+
+### 4. Lessons learned / what I'd do next
+- **Do a standalone micro-testbench before integrating a new arithmetic block.** I burned ~8 evaluations debugging the CSA merge; an isolated test of the prefix adder + lane semantics would have caught it in one step. (My `tbadd.sv` was written but never run — there is no simulator tool exposed, only `run_evaluation`.)
+- **Two latent SystemVerilog traps cost several evaluations**: (a) a `logic` declaration placed *after* its first use silently creates an implicit 1-bit net (`adder_round_result` produced near-zero results for a long time); (b) connecting a 35-bit slice to a 36-bit module output port is a lint error. Declare all signals up front, next to their first use, and use explicit named signals for module port connections.
+- **Next steps, in priority order:**
+  1. Share the `is_greater` comparators with the adder's carry-out (the four 9-bit comparators duplicate adder logic).
+  2. Replace the popcount's 5-level `+` chain with a carry-save compressor tree.
+  3. Restructure the `add_prefix` "other"/`g_pass` generate branches — Yosys's mapping of the Sklansky fanout-32 node was visibly poor (long `A2O1A1O1I` chains on the critical path).
+  4. Try the vector shifter as *three* small shifters with explicit amount zero-extension rather than one wide shifter, to shrink the amount decoders.
+  5. Re-attempt the single-adder merge only with a proper per-mode lane-partition scheme (mask the round constant into the correct lane positions and handle the boundary carries explicitly), not a plain CSA.

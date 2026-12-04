@@ -1,0 +1,34 @@
+## Summary
+
+**Best design: `v4.v` — PASS, ADP 1.922e6** (area 4067, delay 472.6 ps), a 2.4× improvement over the starting point's 4.624e6. Note: `v10.v` is functionally identical to `v4.v` except for a balanced-XOR 4:2 compressor; it was written but **never evaluated** (step limit), so `v4.v` is the verified best.
+
+### 1. Approaches tried
+
+| File | Idea | Result |
+|---|---|---|
+| `starting_point.v` | Given baseline (32-bit psum, per-PE mult+add) | 4.624e6 |
+| `v1.v` | 19-bit internal partial sums, no datapath reset | 3.178e6 |
+| `v2a.v` | Carry-save array, CPA in bottom PE row | 3.231e6 (worse) |
+| `v2b.v` | Carry-save array, **CPA moved outside the array** | 2.021e6 |
+| `v4.v` | v2b + hand-built optimal compressor tree | **1.922e6** |
+| `v3/v3b/v5/v7/v8/v9.v` | Stored Booth/radix-8/radix-4 recoded weight | all failed sim |
+| `v4x.v`, `dump.sv`, `chk.v` | scratch/debug harnesses | not designs |
+
+### 2. Highest-impact optimizations
+
+1. **19-bit internal partial sums** (v1). Max |sum| = 8·128·128 = 2^17 needs only 19 signed bits, not 32. Removed reset from datapath flops too (15 compute cycles of zero-injection flush them before the first `c_valid`). → −31% ADP.
+2. **Carry-save accumulation with the CPA moved out of the array** (v2b). Each PE compresses 8 Baugh-Wooley rows + the incoming (s,c) pair with a 3:2 tree — no carry-propagate adder. The single CPA sits in the output de-skew: registered for columns 0–6 (deskew depth shortened by 1), and *combinational between the array registers and the `c_data` port* for column 7. This decouples the tree from the CPA and was the biggest single win (−37%).
+3. **Hand-built optimal compressor tree** (v4). 2×4:2 → 2×FA → 4:2 = 8 XOR2 levels, vs. 10 that Yosys's default `+` tree produced. Small but real (−5%).
+
+### 3. What didn't work
+
+- **CPA inside the bottom PE row** (v2a): the tree+CPA path was 800 ps, worse than the baseline. Registering the CPA in the PE only helped once it was moved *out* of the array.
+- **All Booth/recoded-weight variants**: repeatedly failed sim. Root causes, in order: wrong digit formula for the 5-bit window; using `neg` as the row sign instead of `m[msb]^neg`; encoding-field bit-order mismatch between encoder and PE (cost me two iterations each time); truncated `4a` row (needs 11 bits, not 10); and finally a wrong decomposition identity (`w = d0 + 8·d1 + 64·d2` with overlapping windows) that I never got to re-verify exhaustively. I burned ~12 steps on this.
+- **`target_delay` sweeps** (250 / 500 / 700 / 1000): no meaningful ADP movement. 500 ps (the default) is already good; only ≥1000 ps relaxes cells enough to cost more area than it saves delay.
+
+### 4. Lessons learned
+
+- **Verify a recoding identity exhaustively in a standalone harness *before* writing RTL around it.** A 20-line check over all 256 weight values would have saved every Booth iteration. I should have built a self-checking PE testbench (weight × activation sweep) on step 1 and reused it.
+- **Be careful with concatenation field order.** `{a,b,c}` puts `c` at the LSB; this bit me three separate times when packing/unpacking encoded weights. Name fields explicitly on both sides.
+- **The dominant lever here was arithmetic structure, not synthesis knobs.** Narrowing the accumulator and moving the CPA out of the array gave 2.4×; `target_delay` gave ~0.
+- **Unverified variants are not results.** `v10.v` was written on the final step and never evaluated — it should be run first by the next agent, since the balanced 4:2 compressor is a plausible further ~3–5% win. Also worth trying next: a **2-stage PE pipeline** (reduce tree in stage 1, add in stage 2) with all deskew columns reduced to 6 bits, and **radix-4 Booth with a properly verified digit table**, which should cut the tree from 8 XOR2 levels to ~6.

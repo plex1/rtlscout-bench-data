@@ -1,0 +1,41 @@
+## Summary
+
+**Final result:** `design.sv` (= `design12.sv`) — PASS, **1,893,337** area_delay_product, down from the starting point's **4,624,409** (**59% reduction**). Best with `target_delay=300` (delay 414 ps, area 4569).
+
+### 1. Approaches tried
+
+| Variant | Idea | Cost | Verdict |
+|---|---|---|---|
+| `starting_point.v` | baseline systolic | 4.62M | reference |
+| `design.sv` (v1) | row-aligned dot-product + adder trees | FAIL | **wrong semantics** |
+| `design2.sv` | faithful systolic, 19-bit accumulators | 3.11M | kept as safe base |
+| `design3.sv` | retime: register the product, split mult/add | FAIL | **wrong semantics** |
+| `design4.sv` | carry-save accumulate | 3.01M | good |
+| `design6.sv` | + Booth radix-4, `corr` word (no incrementer) | 2.63M | good |
+| `design7.sv` | + Booth digits **pre-decoded in weight chain** | 2.35M / **2.00M**@300 | good |
+| `design12.sv` | + **arrival-ordered** compress tree | **1.89M**@300 | **best** |
+
+### 2. Biggest wins
+
+1. **19-bit accumulators** (32→19). A column sum is exactly 8 signed 8×8 products, range [-130048, 131072] → fits 19-bit 2's complement. Output is pure sign extension. Biggest single area cut.
+2. **Carry-save accumulate** — replaced 64 × 19-bit carry-propagate adders with 3:2 compressors plus one CPA per column at the output. Cut delay 793→656.
+3. **Booth digits pre-decoded in the weight shift chain** — since `w` is stationary, the recode happens once at load time and shifts down as 12-bit groups, removing ~3 gate levels from the critical path for +256 flop bits.
+4. **Sparse `corr` word instead of Booth incrementers** — `~mg + 1` per row was measurably worse (`design9`: 2.52M); injecting the four `+1`s as one sparse operand into the tree won.
+5. **Arrival-ordered tree** (`design12`) — reduce the early register-output partial sum first, let late Booth partial products join at stage 2. Delay 441→414.
+6. **`target_delay=300`** — worth ~15% on this design; 250/350 were worse.
+
+### 3. What failed (the important part)
+
+**Two structural rewrites failed on a subtle spec detail.** My first instinct was to replace the systolic wavefront with a row-aligned dot-product (far fewer registers: 896 vs ~2900 flop bits). It passed 210 checks then broke at the *mid-drain weight reload*. Diagnosis: in the original, weights shift through PEs *during* the stall, so each product uses whatever weight sits in that PE when it's formed. Any architecture that snapshots weights at one instant, or forms a product a cycle early, is wrong. This killed both v1 and `design3` (the register-the-product retiming looked free but breaks exactly there: `prod_q` freezes during a stall while `w` shifts). **The systolic timing is load-bearing — verify mid-drain reloads first, not last.**
+
+Also regressed: `design8` (per-row accumulator narrowing) was **mathematically wrong** — in carry-save only `S+C` is bounded, not `S` and `C` individually, so truncating each breaks the invariant. `design10` (CPA before deskew) saved 532 flop bits but the CPA became critical (2.10M). `design11` (one-hot 16-bit digit selects) cost more area than delay it saved (2.24M).
+
+### 4. Lessons / what I'd do differently
+
+- **Read the vectors for adversarial cases before optimizing.** The mid-drain reload cost me several steps; the failure only surfaced 500 checks in, and the error line numbers were what finally localized it.
+- **I should have swept `target_delay` right after `design7`.** It was a free 15% and I left it late.
+- **Test the "obvious" cheap wins first.** Per-row width narrowing and the CPA-before-deskew were both plausible and both lost.
+- **Area regressions hide in retiming.** Pre-decoding Booth digits *added* flops but won on delay; one-hot selects added more and lost. Delay-only optimizations need the area column checked every time.
+- **Don't trust a passing prefix.** 210/506 checks passing meant nothing about the reload case — the bug was in a corner the first 200 cycles never exercise.
+
+One caveat on the reported number: 1.89M assumes scoring uses `target_delay=300`. At the default target it measures **2,300,406** — still the best of all variants at default, and 50% below baseline, but worth confirming which target the harness uses.

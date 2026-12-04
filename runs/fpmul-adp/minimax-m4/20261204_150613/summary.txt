@@ -1,0 +1,44 @@
+# Session Summary — `fp_mul_e5f10` (binary16 multiplier)
+
+**Final result: PASS (0/18,874,371 errors), cost = 97,773 area_delay_product** vs. 145,429 for `starting_point.v` — a **33% reduction**. Best design: **`design.v`** (identical to `d12.v`).
+
+---
+
+## 1. Approaches tried
+
+| # | File | Idea | Cost |
+|---|---|---|---|
+| 0 | `starting_point.v` | baseline (two separate normal/subnormal datapaths) | 145,429 |
+| 1 | `d1.v` | unified single-shift datapath (6-stage ascending shifter) | 130,657 |
+| 2 | `d2.v` | descending-order width-truncated shifter + comparator-based `normal` + early overflow | 104,878 |
+| 3 | `d3.v`/`d4.v` | prefix-AND incrementer; late-carry-free exponent pack | 102,213 |
+| 4 | `d5.v` | sticky from prefix-OR of product | 102,197 |
+| 5 | `d6.v`/`d10.v`/`d11.v` | 12-bit LZC on `prod[21:10]` (replacing 22-bit tree) | 99,825 |
+| 6 | `d7.v` | 2-level wide-AND incrementer | 100,451 |
+| 7 | **`d12.v` = `design.v`** | **explicit balanced row-adder tree for the 11×11 product** | **97,773** ✅ |
+| 8 | `d8.v` | dual parallel shifters (normal + subnormal), muxed late | 106,189 ❌ |
+| 9 | `d13.v`/`d14.v`/`d15.v` | hand-built CSA/Dadda 3:2 compressor tree | incorrect ❌ |
+| 10 | `d16.v` | prefix-OR sticky with `so[s-1]` select | 100,731 ❌ |
+
+## 2. Optimizations with the most impact
+
+1. **Unified single-shift datapath (−15k).** Replaced the two parallel normal/subnormal paths with *one* right-shift-with-sticky where `s = max(11 − lz, 26 − sum)` covers both cases. This was the single biggest win — it removed an entire shifter + sticky + incrementer. Area 108.7 → 82.4.
+2. **Descending-order, width-truncated barrel shifter (−26k).** Shifting by 16 first lets each later stage be narrower (27→19→15→13→12 bits), saving ~50 mux2 cells.
+3. **12-bit LZC on `prod[21:10]` instead of 22-bit (−2.6k).** Smaller tree, fewer muxes, and `sn = 11 − lz` comes out directly.
+4. **Late-carry-free pack (−2.7k).** The rounding carry is the last-arriving signal, so instead of feeding it into the exponent adder I precompute both candidate exponents and use it only as a 2:1 mux select — the same trick keeps it off the fraction path.
+5. **Explicit row-adder tree for the multiplier (−2k).** Beating Yosys's inferred `*` by writing `r0+r1`, `s01+s23`, … as a balanced tree.
+
+## 3. What didn't work / caused regressions
+
+- **Dual parallel shifters (`d8.v`)**: delay improved (1189→1143 ps) but area grew 84.4→92.9 — net worse.
+- **Hand-written CSA/Dadda trees (`d13`–`d15`)**: three attempts, all functionally wrong. The column bookkeeping for carries is easy to get subtly wrong; `d15.v` got to 1M errors (one dropped carry bit at column 22) but never passed. **Should have abandoned this after the first failure** — it consumed 3 steps for zero gain.
+- **`target_delay` sweeping**: 1400 ps made it *worse* (110,434) and 250 ps matched the 500 ps default exactly. The tool's synthesis flow is largely insensitive to this knob here; the RTL structure was the real lever.
+- **Prefix-OR sticky (`d16.v`)**: the `so[s−1]` select mux cost more than the 5 AND-OR terms it replaced (100,731 vs 97,773).
+
+## 4. Lessons learned
+
+- **Get correctness nailed via the smallest correct variant first.** `d1.v` went through 5 bug-fix iterations (NaN polarity, subnormal carry bit, `ovf31` for exponent-field 31, incrementer prefix off-by-one, signed vs. unsigned `sn`/`ss` comparison). Each was found only by running the full 18.9M-vector evaluation — worth its cost.
+- **The reference model's exact semantics matter.** `overflow` in the golden model is `lhs > 45 + lz`, which means exponent-field **31 must also overflow** (`ovf31`), not just `≥ 32`. This cost several iterations to find by inspection.
+- **Signed/unsigned comparison of `sn` vs `ss`** was a recurring trap (`6'd54 >= 6'd24` unsigned when the intent was signed). Explicitly writing `(sn[5] == ss[5]) ? … : ss[5]` avoided it.
+- **Prefer synthesis-inferred arithmetic + structural reshaping over hand-built compressor trees.** The `+`-tree restructure of the multiplier gave a clean, correct, measurable win; the hand-built CSA tree never worked.
+- **The area-delay product is a product, not a sum** — a 4% delay win can be undone by a 10% area loss. `d8.v` is the clean example.

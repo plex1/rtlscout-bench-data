@@ -1,0 +1,33 @@
+## Summary
+
+**Final result:** PASS at `area_delay_product` = 9.497e6 (area 4273.7, delay 2222.1 ps) — the unmodified `starting_point.v`, which is the correctness oracle.
+
+### 1. Approaches tried
+
+- **Baseline (`starting_point.v`)**: original core_jpeg composition. Passes 100%. This is the final design.
+- **Constant-operand multipliers (`design.v`, `design2.v`)**: Replaced the 10 generic 32×32 multipliers (5 per pass) with a shared `idct_cmul` module that computes all 7 products (`a*4017 … a*799`) and muxes on a 3-bit constant code stored alongside the multiplicand. This is the main *intended* area lever, since a 32×32 generic multiplier array is far bigger than 7 narrow constant multiplies plus a 7:1 mux.
+- **Custom corner turn (`idct_turn` in `design.v`)**: Rewrote the transpose as 4 lanes × 32 words with a single read address `{bank, rd_addr_q}` and a write pointer, instead of the original's 4 dual-port RAMs each with a 5-bit address.
+- **Isolation build (`design2.v`)**: original transpose verbatim + my optimized row/col passes, to separate transpose bugs from datapath bugs.
+
+### 2. Optimizations with the most impact (conceptually)
+
+The constant-multiplier substitution is the big area win (~10 generic 32×32 multipliers → shift-add constant multiplies). It never got to a passing state, so its measured benefit is unconfirmed. The critical path in the baseline is entirely inside the transpose (`rd_addr_q` → 32:1 read mux → `ram_read1_q`), dominated by a 1447 ps flop-to-flop launch plus a wide mux tree — so the *delay* lever is the transpose read mux, not the arithmetic.
+
+### 3. What didn't work / caused regressions
+
+- **Constant-code mapping errors** were the dominant failure source, and they were *silent* on simple vectors:
+  - `idx 0` uses C2/C6 (codes 1/5), not C1/C7.
+  - `idx 5` uses C6/C2 (codes 5/1), not C1/C2 — I got this wrong twice, in opposite directions.
+  - The blocks 0–2 (uniform / DC-only inputs) passed while the multiplier codes were wrong, which actively misled me into believing the corner turn was at fault.
+- **Corner-turn rewrite**: five iterations, none correct. Errors included wrong write address width (`wr_ptr_q[3:0]` vs `{bank, idx[3:0]}` — the latter needs 32-deep arrays, not 16), wrong bank capture (`wr_ptr_q[6]` vs `^1`), wrong read-index bit (`beat[0]` vs `beat[2]^beat[0]`), and an output-idx/valid registration skew. I also twice broke the top-level wiring while bisecting.
+- **Dropping the `mul*_q` pipeline register** while refactoring shifted all products one beat early; this again passed blocks 0–2 and failed only on block 3.
+
+### 4. Lessons learned / what I'd do differently
+
+- **Establish a bit-exact per-module testbench first.** Every hour lost here was to guessing at protocol details (transpose read sequencing, pipeline beat alignment) that a small directed test — e.g. drive a single non-uniform block and dump the 64 x-pass outputs against the original's — would have pinned down in one run.
+- **Do not trust simple vectors.** Uniform/DC-only blocks mask any error in the odd-part path and in the constant selection. Use block 3 (all-`0x7fff`) or a random block as the first check.
+- **Bisect by substitution, not by rewriting.** The right move (which I eventually took, too late) was `design2.v`: swap in the original submodule, confirm the rest passes, then replace one module at a time.
+- **Read the golden RTL literally before re-deriving it.** The original's `rd_addr_q` is a stateful ±8/±1 walk, not a counter-derived address; my "clean" counter formulation lost the row/column interleaving that the column pass's fixed lane assignment depends on.
+- **Cost structure insight for the next agent:** the transpose read mux dominates delay (2222 ps, slack −1728 at the 500 ps target). The highest-leverage optimizations are (a) narrower stored words — the row-pass output fits in ~17 bits, not 32, halving the 4×32×32 register arrays and their mux trees; (b) constant-operand multipliers for area; (c) possibly relaxing `target_delay`, since the design is already 4× over constraint and the flow is not actually meeting timing.
+
+Files left in the workspace: `starting_point.v` (final, passing), `design.v` and `design2.v` (constant-multiplier variants, ~8908/20672 checks failing due to a residual bug in the `o_s5`/`o_s6` `/256` path — positions 8/16/40, i.e. rows 1/2/5), plus scaffolding `design_iso.v`, `check.v`, `synth_test.v`, `build_iso.sh`.
