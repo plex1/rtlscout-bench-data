@@ -1,0 +1,37 @@
+## Summary
+
+### Final result
+Best design: **`design9.sv`** — PASS, `area_delay_product = 1.96e6` (delay 476.6 ps, area 4112.7) at `target_delay = 250`.
+Baseline `starting_point.v`-equivalent (`design.sv`) was 3.23e6 → **~1.65× better**.
+
+### 1. Approaches tried
+| File | Idea | Result |
+|---|---|---|
+| `design.sv` | ref semantics, 19-bit accumulators, merged skew/east chain, no unused `a_east` | PASS, 3.23M |
+| `design2.sv` | broadcast A per row, no east hops, no de-skew | **FAIL** – breaks cycle-accuracy (mid-drain weight reloads see different tile rows per column) |
+| `design3/4.sv` | narrower per-row widths, fused MAC expression | PASS, 3.14M |
+| `design5.sv` | **carry-save (CSA) accumulator** + Baugh-Wooley PPs + Sklansky prefix adder at column bottom | PASS, 2.02M |
+| `design9.sv` | same as 5 but parameterized Wallace 3:2 tree, carry-vector LSB dropped | PASS, **1.96M** (best) |
+| `design11/13/14.sv` | try to remove the `en` mux from the CSA registers by gating products to zero | **FAIL** – semantics broken |
+| `design12/16.sv` | single binary accumulator register (half the FFs) + prefix adder | PASS but 2.9–3.0M (delay blows up) |
+| `design15.sv` | radix-4 Booth PPs (4+corr instead of 8 rows) | PASS, 2.18M (worse) |
+| `design17.sv` | design9 with plain adder at column bottom | PASS, 1.97M (≈ same) |
+
+### 2. Highest-impact optimizations
+- **Carry-save accumulator** (two words `s`,`c` per PE with a 3:2 tree including the new product) removed the full 19-bit carry-propagate adder from the per-PE critical path: delay 752 → 492 ps. This was the single biggest win.
+- **Sklansky parallel-prefix adder** only at the column bottom (off the critical path) — cheap and keeps the FF→output path short.
+- **Narrow accumulator width 19 bits** (instead of 32) plus sign-extension only at `c_data`; dropped the always-zero carry LSB.
+- **`target_delay = 250`** gave the best area×delay point for this design (476 ps); 100 ps and 400–2000 ps were all worse.
+
+### 3. What didn't work
+- Removing the east-hop/skew chain (`design2.sv`): cycle-accurate semantics *require* the per-column timing skew — a mid-drain weight reload mixes different tile rows per column.
+- Removing the `en` mux by forcing zero products during load (`design11/13/14.sv`): the PE register is a *streaming* partial sum, not a hold accumulator; zero-injection cannot preserve state and row-0 self-feedback caused runaway accumulation.
+- Narrow per-row widths in the CSA version: sign-extending a redundant (s,c) pair across differing widths is invalid (truncation loses bits).
+- Single binary accumulator (`design12/16.sv`): fewer FFs (−1150) but the carry-propagate adder returns to the critical path (765 ps), net loss.
+- Radix-4 Booth: extra correction-word logic made it slower than plain Baugh-Wooley.
+
+### 4. Lessons learned / next time
+- Establish early that the reference's **per-PE timing skew** is part of the functional contract, not just an artifact.
+- The cost is dominated by **flip-flop count** (~4100 FF); the only real lever is critical-path delay (ABC maps to the constraint, so `target_delay` is the dominant knob, not RTL area tricks).
+- Best next experiment (untried): split the per-PE tree so the multiplier's partial-product reduction is *registered* separately from the accumulation (pipelining the CSA input), or use a 3-operand `(s,c,p)` adder tree with explicit compressor cells instead of XOR/MAJ `csa3` to shave the XNOR-chain delay that dominates at 476 ps.
+- Keep the working `design9.sv` as the fallback — all later variants either regressed or failed correctness.

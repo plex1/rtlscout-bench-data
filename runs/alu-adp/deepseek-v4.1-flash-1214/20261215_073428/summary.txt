@@ -1,0 +1,36 @@
+# Session Summary
+
+## Final state
+- **Best passing design: `design.sv` (as of eval #15/#56) — cost 532,881 area_delay_product (delay 1399.8 ps, area 380.68)** vs. baseline `starting_point.sv` at 645,629 (delay 1462 ps, area 441.5). ~17.5% cost reduction, 100% correctness (0/1,028,192 checks failing).
+- ⚠️ **The very last edit (eval #60) is BROKEN** (ROR-via-bitrev attempt). It must be reverted before continuing:
+  - In `assign shift_amt = ...` restore the plain form: `assign shift_amt = div_valid ? {26'b0, div_shift} : operand_b_i;` (drop the `ror32 ? {b[31:5], 5'd0 - b[4:0]}` term).
+  - Remove `|| ror32` from the `shift_left` assignment.
+  - Re-add the rotate term to the shifter stage: in the `g_fill` branch change `enb ? fill_bits[bi] : ...` back to `enb ? (ror32 ? sh_stage[st][bi+SH-32] : fill_bits[bi]) : ...`. (The `ror32` signal declaration itself can stay.)
+- Intermediate best also exists as `starting_point.sv` (shifter unification only, 543,075).
+
+## 1. What worked best
+- **Unifying the three separate shifter datapaths** (32/16/8-bit lanes) into one 5-stage per-byte-lane logarithmic shifter with per-lane amounts and per-lane sign fill (`enb[p][st]`, `lane_fill`), and replacing the 64-bit double-width ROR shifter with a rotate-wrap term inside the stages. This alone took 645k → 543k.
+- **Replacing the shift-based `bmask` generator** (`(32'hFFFFFFFE << bmask_a_i)` then `<< bmask_b_i`) with a cheap 6-bit add + 32 comparators: `bmask_hi = bmask_a + bmask_b + 1; bmask[m] = (bmask_b <= m) && (bmask_hi > m)`.
+- **Hand-written 32-bit Sklansky prefix adders** (`alu_add32`, 4-bit blocks then 3-level prefix) with carry-in folded into bit 0 and lane-boundary carry breaks (`g[7]=g[15]=g[23]=cin, p=0` for 8-bit; `g[15]` for 16-bit). Also removed the reference's 4-bit interleaved padding adder.
+- **Simplified the divider's comparator**: the existing subtractor's carry-out and `|AddOut_D` give `>`/`==` in DIVIDE, removing the separate 32-bit magnitude comparator. (Kept the original registered datapath/FSM exactly.)
+- **Hierarchical `ff_one32`** (byte-wise leading-one detect + 4:1 mux) replacing the 32-entry LUT tree.
+- Using plain `+` for the rounding adder (`adder_round_result = adder_result + adder_round_value`) beat my hand-built prefix version by ~12k cost (Yosys maps it better).
+
+## 2. Things that caused regressions / bugs (avoid repeating)
+- **Width/context-determined subtleties**: `clb_result = ff1_result - 5'd1` in the reference is *context-determined to 6 bits*, so `ff1=0` yields 63, not 31. This changes `div_shift` and thus divider latency. Must be written `{1'b0, ff1_result} - 6'd1`.
+- **Implicit nets**: forgetting to declare `Cnt_DN` silently truncated the divider counter to 1 bit (Verilator/`default_nettype` not set). Always declare all signals.
+- **Removing the async reset from divider data registers** was functionally fine but gave no measurable benefit; not worth the risk.
+- **Folding the lane-order swap into small per-lane amount muxes with an extra `& amt_mask` stage** cost +16k (delay went up). Keep the single 32-bit `shift_amt_left` reorder + `shift_amt_int` mux.
+- **ROR via bit-reversal** (`bitrev(bitrev(a) >> (32-n))`) was not completed/correct — the rotate-wrap mux version is what's in the good design.
+- `target_delay` barely matters: 200 ps and 500 ps give identical netlists; 5000 ps only slightly shrinks area at higher delay (worse product). Keep 500.
+
+## 3. Structural insight about the cost metric
+The tool is unconstrained (worst slack ≈ −900 ps at 500 ps target), so the reported delay is essentially the **unmapped-depth delay** and area is cell-count-driven. **Reducing logic depth / structural levels and sharing datapaths** is what lowers cost; upsizing/timing pressure does nothing.
+
+## 4. Next steps I'd try
+1. Revert the last edit (see above) to restore 532,881.
+2. **Time-multiplex the two adders**: compute the rounding add as the low 16 bits of a shared 32-bit adder plus a separate 16-bit upper adder (no carry between halves), rather than a full second 32-bit adder — the shifter input only needs `round_op` results, and `adder_round_value[31:16]`/carry path can be simplified. Alternatively implement rounding by pre-adding `bmask[31:1]` into the main adder's operand B when `round_op` (rounding constant is independent of the operands).
+3. **Merge `shift_op_a` muxing with the bit-reversal**: `operand_a_rev` currently forces a separate 32-bit reversal for left shifts; a stage-0 "reverse" mux could be folded into the first shifter stage.
+4. **Result-mux consolidation**: the 57-way result mux is a large part of the tail delay (`AO32/OR4` chains). Group by "is it shift_result / is it pack_result / ..." and pre-mux on fewer wide buses, and note many opcodes share identical data paths (`ALU_ADD..SUBUR` + shifts all mux `shift_result`).
+5. Divider: consider using a narrower iteration adder (it's already 32-bit; a 2-cycle-per-bit scheme would change latency and is **forbidden** — cycle count must match exactly, so only structural/area changes inside the 32-iteration loop are legal).
+6. Keep `tb.sv`/`vectors.dat` untouched; the checker requires `ready_o` to match cycle-for-cycle, so any divider change must preserve `OpBShift_DI` loading and the IDLE/DIVIDE/FINISH state sequence.

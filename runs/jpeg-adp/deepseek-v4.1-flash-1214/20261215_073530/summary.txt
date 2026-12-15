@@ -1,0 +1,25 @@
+## Summary
+
+### Final result
+**`design5.sv`** — PASS (0/20672 errors), cost **3,925,232** area_delay_product (area 4230, delay 928 ps), vs. baseline **9,496,575** → **2.4× improvement**.
+
+### 1. Approaches tried
+- **`design.sv`** (v1): rewrote both 1-D passes with narrowed datapaths (13-bit constants, product/butterfly widths cut) + replaced the 4×32×32 dual-port transpose RAMs with a **double-buffered 8×8×20 shift-register bank**. Cost 5.41M.
+- **`design3.sv`**: replaced the 5 general multipliers with **hand-built carry-save multiplier trees** (`csa_mul` = 13 partial products → 3:2 compressor levels → single CPA), split the CPA into the next pipeline stage so the multiplier no longer dominates the critical path. Cost 4.33M.
+- **`design5.sv`** (best): added a **column register bank (`col_r[0:7]`)** in the transpose, loaded at block handoff and at each column shift, which removes the 16:1 read mux from the y-pass input path. Cost **3.93M**.
+
+### 2. Highest-impact optimizations
+1. **Shift-register transpose replacing the 32×32 RAMs + read mux decode** (9.5M → 5.4M) — the original's `rd_addr_q → ram_read1_q` mux tree was the baseline critical path at 2222 ps.
+2. **Fixed-constant CSA multiplier trees** (5.4M → 4.33M) — the 32×32 generic multiply was the next bottleneck.
+3. **Registered column read (`col_r`)** (4.33M → 3.93M) — cut the transpose-read → y-pass-input path.
+4. **Bit-exact 181/256 as CSA + truncate-toward-zero fixup** (`>>> 8` plus a `(x<0 && |x[7:0])` increment) rather than a real multiply/divide.
+
+### 3. What failed
+- **`design4/6/7/8/10.sv`**: adding/removing pipeline stages inside `idct_pass` **breaks the beat alignment** — the `x0..x3` / `v0..v3` index pipeline must match exactly the number of stages the butterfly consumes, and `bout` writes are keyed to specific `x3` values (beats 3, 6, 7). Every attempt to restructure the odd-part (`d65`/`d56` → `csa181` → CPA) into one-adder-per-stage shifted the beat schedule and produced large error counts. Worth redoing carefully by re-deriving the whole beat table, not by local edits.
+- One real bug worth recording: using `p65[31:8]` as a bit-slice instead of a signed `>>> 8` gives wrong sign extension for negative values — must use `$signed(p) >>> 8` plus the non-zero-remainder increment.
+- `target_delay` sweeps (250 / 2000) gave no improvement — the synthesis result was identical at 500/250 and slightly worse at 2000. RTL structure is the real lever here.
+
+### 4. Lessons / next steps
+- The remaining critical path is **two 32-bit adders in series** in the odd-part difference computation (`p1-p2` etc. inside `idct_pass`, path `o_s7 → d65`). Splitting that single-adder chain (keeping beat counts identical by moving work into otherwise-idle beats) is the clear next win.
+- The x-pass and y-pass have **free schedule slots** (beats 6, 7 in the original are lightly used) — exploit those for pipelining instead of adding latency, which is what broke designs 4/6/7/8/10.
+- Keep the transpose handoff rule intact: when `wr_done` coincides with the read-bank handoff, row 7 must be sampled from `bank[7][1]`, not `bank[7][0]` (`wr_rdbank` term in `col_r`).

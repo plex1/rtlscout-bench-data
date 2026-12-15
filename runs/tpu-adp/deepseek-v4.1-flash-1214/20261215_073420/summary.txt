@@ -1,0 +1,32 @@
+# Summary
+
+## Final result
+**PASS**, cost **2.229e6** area_delay_product (delay ~507 ps, area ~4392) — a **2.07× improvement** over the provided `starting_point.v` (4.624e6, delay 1004 ps, area 4604).
+
+Best files:
+- **`design_v22.sv`** — the best *verified* design (2.247e6 @ target_delay=500; 2.229e6 @ target_delay=350).
+- `design_v23.sv` — written at the last step (raw 8-bit weight storage instead of 12-bit Booth encodings, plus dropping the always-zero LSB of the carry row); **not yet evaluated**.
+
+## What worked (in order of impact)
+
+1. **Narrow accumulator 32→19 bits** (max |C| = 8·128·128 = 131072), sign-extending to 32 bits only at the output. Pure area win, verified bit-exact (`design_v3.sv`, 4.62M → 3.31M).
+2. **Split multiply and accumulate across the pipeline register** (`design_v5.sv`, 3.31M → 2.70M). The reference has `w_reg → 8×8 mult → 19-bit add → psum_reg` in one cycle (~1004 ps, 21 gate levels). Registering the product and re-aligning the accumulate chain (`q0d` extra delay, last stage's add combinational) halves the critical path. Latency is unchanged, and the operands/weights paired are *exactly* the reference's, so mid-stream weight reloads still match.
+3. **Hand-built radix-4 Booth multiplier with a carry-save tree** (`design_v7/v8`, 2.70M → 2.60M). 4 partial products (17-bit signed, sign-extended magnitudes, neg bits folded into one row), 3 levels of 3:2 CSA, then a **Kogge-Stone prefix adder** (`ks17`) instead of a ripple chain.
+4. **Pre-encoded Booth weights** stored in the shift chain (`design_v11.sv`, 2.60M → 2.45M) — removes the decode from the multiplier path.
+5. **Register the product in carry-save form (s,c)** and move the CPA into the accumulate stage (`design_v15/v17/v19`, 2.45M → 2.285M). Key trick: keep the CSA tree at **17 bits** so `sr + cr` sums *exactly* to the signed product (no wraparound), then each accumulate stage is **one 3:2 compressor + one prefix adder**.
+6. **Trim accumulate-chain register widths** to the minimum per stage (17/17/18/18/18/18 bits) — `design_v22.sv`, 2.285M → 2.247M.
+7. **`target_delay=350`** gave a small extra win (2.229M).
+
+## What didn't work
+- **Broadcasting A rows with uniform (i+7) delay to delete the 532-flop output de-skew** (`design_v2/v10`): *fails* — mid-flight weight reloads make the per-PE `i+j` skew distribution observable. The reference's pipeline *distribution* must be preserved, not just its latency.
+- **Fully carry-save accumulate chain** with a single final CPA (`design_v20`): correct but worse (2.61M) — wider registers (2×19b × 7) outweighed the saved adders.
+- **Carry-select final adder** (`design_v12`) slightly worse than prefix.
+- **Booth CSA at 16 bits** (`design_v9`): wrong — truncating rows breaks sign extension; the CSA rows must be 17 bits.
+- Replacing prefix adders with behavioural `+` (`design_v21`): 2.36M, worse than explicit Kogge-Stone.
+
+## Lessons
+- Preserve the reference's **per-PE cycle distribution**, not just the end-to-end latency (weight reloads expose the difference).
+- Splitting a long MAC path at an *unobservable* point (the product) is the single biggest delay lever — and it's free.
+- Carry-save pairs must be wide enough that `s + c` equals the exact value; otherwise later compression corrupts it.
+- Explicit structural adders (Kogge-Stone) beat Yosys's default `+` mapping on this library; and the width of every intermediate register matters at ~4400 µm² total.
+- Next time: verify `design_v23.sv` first (it should shave ~200 flops), then try pushing the CSA tree one level into the weight register or sharing the 8 Booth digit encoders per column instead of per PE.

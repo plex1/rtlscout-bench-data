@@ -1,0 +1,40 @@
+## Summary
+
+### Final result
+**Best design: `pdpu_v8.sv`** — PASS (0/1,999,992 errors), **ADP = 704,849** (delay 746.5 ps, area 944.2). Baseline `starting_point.v` was ADP = 968,045 (delay 910 ps, area 1063.5), so a **~27% ADP improvement**.
+
+### 1. Approaches tried
+All variants keep the 5-cycle latency and reset-less flop interface, and are bit-exact to the combinational oracle.
+
+| File | Idea | ADP |
+|---|---|---|
+| `starting_point.v` | upstream reference | 968,045 |
+| `pdpu_opt.sv` | restructured + unsigned-max trick + folded negation | 1,089,777 |
+| `pdpu_v2.sv` | rebalanced + tree LZC + fused round/negate | 994,479 |
+| `pdpu_v3.sv` | 6 combinational segments, CSA split 3/3 | 833,782 |
+| `pdpu_v4/v5.sv` | max-tree split across stages (worse) | 914k / 1.20M |
+| `pdpu_v6.sv` | v3 + **parallel-prefix (Kogge-Stone) 7-bit comparators** | 730,458 |
+| `pdpu_v7.sv` | diff+popcount moved into max-tree stage | 753,364 |
+| **`pdpu_v8.sv`** | **v6 + CSA split 2/4 instead of 3/3** | **704,850** |
+| `pdpu_v9.sv` | sign-fold XOR moved before the shift (arith shift) | 733,221 |
+
+### 2. Optimizations that mattered most
+1. **Parallel-prefix comparators (`gt7`)** replacing the `>` operator in the exponent max tree — the single biggest win (833k → 730k). Yosys synthesized `>` as a ripple chain; an explicit Kogge-Stone generate/propagate tree on `a & ~b` / `~(a^b)` cut the max tree delay dramatically.
+2. **Unsigned-max reformulation**: signed max over 7-bit items is *identical* to unsigned max of `item ^ 7'h40`. This lets the whole tree be unsigned comparisons (and works because the reference comparator's tie-break picks the same *value*).
+3. **Eliminating 17 × 20-bit two's-complement negators**: `sign ? (2^W − al) : al` becomes `(al ^ {W{sign}}) + sign`, with the `+sign` terms collected as a single **popcount** (5-bit) added as one extra CSA operand.
+4. **Pipeline rebalancing across the 6 combinational segments** (5 flop stages, with the posit encoder after pipe5): the naive design had a 910 ps critical path in one segment; splitting the CSA tree 2/4 rather than 3/3 (`v8`) shaved another 25k ADP.
+5. **Tree-based `lzc32`** (log depth) replacing the linear-priority `lzc`, plus simplified `exp_adjust = 6 − nlz` (the constant `DECIMAL_POINT` arithmetic collapses).
+6. **Fused round + conditional negate** in the posit encoder (`a_sel + cin`), and a single left-shift instead of the reference's `<<MAX_SHIFT` then `>>shamt`.
+
+### 3. What didn't work / regressed
+- `pdpu_opt.sv` (1.09M): putting max-tree *and* diff in the same segment created a 1183 ps path; also hit real bugs — `var` is a reserved keyword, the sign-fold must be applied over the **full 20-bit** width, and `exp_max` needs its own flop per pipeline stage (I initially registered it 2 stages late).
+- `pdpu_v4/v5.sv` (914k / 1.20M): splitting the max tree across two stages, or merging abs+lzc+normalize+encode into one segment, both made the longest segment longer.
+- `pdpu_v7.sv` (753k): moving diff+popcount into the max-tree stage overloaded it.
+- `pdpu_v9.sv` (733k): the arithmetic-shift sign-fold trick is functionally correct and did remove work from the align stage, but the posit encoder segment became the critical path (763 ps), so no net gain.
+- `target_delay` sweep (900 ps): slightly *worse* (844k vs 833k on v3) — the RTL structure was the real lever, as the tips suggested.
+
+### 4. Lessons / next steps
+- On this Yosys/ASAP7 flow, **comparison operators become ripple chains**; writing explicit prefix networks is the highest-leverage RTL change for any max/min/compare tree.
+- The **critical path wanders** between segments as you optimize — always re-read the worst path from the evaluation report rather than guessing.
+- Sign-folding into a popcount is a cheap way to avoid N wide negators; but note it must be applied at full accumulator width (`SUMW=20`), not `ALIGN_WIDTH=14`.
+- Remaining opportunity for the next agent: `pdpu_v8`'s critical path is still the seg3 (diff + align shift + 2 CSA) → seg4 (4 CSA + CPA) region at ~746 ps. Splitting the *align barrel shifter* itself across a flop (shift by `shamt[3:2]` before the flop, `shamt[1:0]` after) or reducing the `IW` exponent items from 7 to 6 bits (the true range of `rg_exp_c` is much smaller than 7 bits) would likely shrink both area and delay further. Also worth trying: a final evaluation of `pdpu_v8.sv` with `target_delay` ~700–750 ps.

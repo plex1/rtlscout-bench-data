@@ -1,0 +1,35 @@
+## Summary
+
+**Final result: PASS, best cost 3.704e+06 area_delay_product** (`design_v6.sv`), down from the starting point's 9.497e+06 — a **2.56× improvement**.
+
+### Approach progression (all bit-exact vs. the original)
+
+| File | Cost (area_delay) | Area | Delay | Key change |
+|---|---|---|---|---|
+| `starting_point.v` | 9.497e6 | 4274 | 2222 | original |
+| `design_v1.sv` | 8.158e6 | 4179 | 1952 | narrowed datapaths, fixed signed `/256` |
+| `design_v2.sv` | 5.772e6 | 3880 | 1488 | one-hot AND-OR read muxes |
+| `design_v4.sv` | 4.199e6 | 3908 | 1074 | merged registers (13→10 stages), pipelined ×181 |
+| `design_v5.sv` | 3.710e6 | 3764 | 986 | constant shift-add multipliers |
+| **`design_v6.sv`** | **3.704e6** | **3609** | **1026** | **removed operand registers** |
+| `design_v8.sv` | 3.805e6 | 3452 | 1102 | CSA-tree multipliers (lower area, worse delay) |
+
+### Optimizations that mattered most
+1. **Narrowed datapath widths** (verified by exhaustive analysis + sim): x-pass products 18×13→30b, x-pass output **20 bits** (19 overflowed on the all-`7fff` vector blocks 3–5), transpose RAMs 20b instead of 32b (4096→2560 flops), y-pass output 17 bits.
+2. **One-hot AND-OR read multiplexers** (`rdmux32x20`) instead of `ram[addr]` decode — killed the 1300 ps high-fanout address flop that dominated the starting point.
+3. **Eliminating the operand registers** — the 5 multiplier operands are almost always the same lane (`b01/b67/b45/b23`), so only `mul0` needs a 2:1 mux; removed 5×(18+13) flops per pass.
+4. **Constant shift-add multiplier trees** instead of generic multipliers (constants selected by beat index → no `mul_b` registers at all).
+5. **Merging pipeline registers**: the fixed-beat schedule is shift-invariant, so `mul_q`/`mul`/`out_stg*` chains could be collapsed.
+
+### What didn't work / regressions
+- `design_v3.sv`: 19-bit x-pass overflow (24 errors on extreme blocks) → reverted to 20 bits.
+- `design_v8.sv` (CSA 3:2 compressor trees): **lower area (3452) but higher delay (1102)**, so worse ADP than v6. Worth revisiting if the critical path is rebalanced.
+- Transpose `rd_addr_q` rewrite in v2 (computed address from `rd_idx_q` directly) broke the permutation — I restored the original incremental FSM.
+- Several bugs from mixing signed/unsigned in `>>>` and from wrong constant terms (number of `~x` inversions must equal the additive constant).
+- `target_delay=1200` on v8 gave a worse ADP (4.07e6).
+
+### Lessons learned
+- The dominant delay was never the arithmetic — it was **fanout on the transpose read address** (mux decode) and then the **multiplier depth**. One-hot AND-OR trees and constant shift-adds were the real levers.
+- Yosys's ASAP7 mapping is very sensitive to fanout; explicit balanced AND-OR trees beat behavioral `ram[addr]` reads decisively.
+- Careful bit-width justification (proving no wrap for the x-pass, and that wrap is impossible in the y-pass) gave a large area win for free.
+- The critical path in v6 runs transpose read → y-pass multiplier; if continuing, I'd pipeline one more stage inside the y-pass multiply (using the spare beat-0..7 schedule) or split the x-pass/y-pass operand muxing, and retry the CSA variant with an extra pipeline cut to combine v8's low area with lower delay.

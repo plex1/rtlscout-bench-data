@@ -1,0 +1,32 @@
+## Summary
+
+**Final state:** `design.sv` — PASS (0/1,028,192 failures), best `area_delay_product` = **4.984e+05** (area 379.8, delay 1312 ps), down from the starting point's **6.456e+05** (≈23% better).
+
+### 1. Approaches tried / what worked best
+Kept the upstream ALU's exact I/O semantics and cycle behaviour, then replaced the expensive datapath pieces one at a time, verifying equivalence after each change:
+- **Comparator-based `bmask`** instead of `~(32'hFFFFFFFE << bmask_a) << bmask_b` (two 32-bit barrel shifters → 6-bit carry-lookahead `bmask_b+bmask_a` plus per-bit `ge_lo & le_hi` decodes). Big win.
+- **Explicit structured prefix adder** for the 9-bit-per-lane add/sub instead of `$signed(...)+$signed(...)`, preserving upstream's exact 9-bit lane encoding (slot bits carry the per-lane carry-in / partition). Tried a 36-bit Sklansky (depth 6), then four 9-bit Sklansky lanes + a 4-bit lane-carry chain (depth 4). The 9-bit-lane variant lowered area (379.8) but slightly raised delay; the 36-bit flat version gave the best product (498k).
+- **Explicit log-depth staged SIMD barrel shifter** replacing the four `$signed(...) >>> ...` shifters. This was the single biggest improvement (645k → 542k). Used a per-lane in-lane/fill select at each of 5 stages, with rotate-wrap gated to 32-bit mode.
+- **Fast find-first-one** rewritten as a pair-merge tree where each level muxes only the index bits needed (16→8→4→2→1).
+- **Single shared adder in the divider** (carry-select conditional-invert) replacing the separate 32-bit comparator and subtractor. Combined with removing the `cnt_result == 0` dependency (replaced by `~|operand_a_i`), this took 536k → 498k, the second-biggest win.
+- Unified bit-manip datapath (`(bmask & P) | (~bmask & Q)`) replacing four separate result wires and mux entries.
+- Replaced the 32-bit rounding `+` with a dedicated 32-bit prefix adder.
+
+### 2. Most impactful optimizations
+1. Explicit staged shifter (removes deep synthesized shift chains).
+2. Sharing the divider's comparator and subtractor into one adder.
+3. Comparator/CLA-based `bmask` (removes two 32-bit shifters).
+4. Explicit prefix adders for the main add and the rounding add.
+5. Unified bit-manip mux datapath.
+
+### 3. What didn't work / regressions
+- **Radix-4 rotate-based shifter with a post fill/fixup mask**: correct after fixing the mask comparison direction, but *worse* (559k vs 536k) — area grew more than depth shrank. Reverted to radix-2.
+- **Flat 36-bit prefix → four 9-bit lanes**: initially wrong because lane carries must chain in 32-bit mode; fixing with an explicit lane-carry chain restored correctness but the flat 36-bit version remained the best product.
+- **Divider comparator sharing, first attempt** (`sum_ext = A - (PmSel ? B : -B)`): broke div/rem — reimplemented as conditional-invert `A + (B ^ ~PmSel) + ~PmSel`, then fixed the carry-out polarity (carry-out=1 means no borrow).
+- ROR wrap needed gating to `vector_mode_i == VEC_MODE32` (16/8-bit ROR degenerates to logical shift).
+- `target_delay` sweep (100 / 500 / 3000 ps) showed little benefit — 500 ps was already the sweet spot; a higher target gave a *worse* product (608k).
+
+### 4. Lessons learned / next time
+- The critical path is dominated by `operator_i`/`bmask` decode → adder → shifter → result mux, and Yosys's timing-driven mapping means **explicit structural depth** matters far more than operator count. Each "cheaper" rewrite must be checked for both area *and* delay; the product is what counts, and the 9-bit-lane adder traded +160 ps for −2 area units — a net loss.
+- Prefer flat/wide prefix networks over hierarchical ones here: the 36-bit Sklansky beat the 9-bit lanes despite more cells.
+- Next steps I would try: (a) reduce the result-mux fan-in by grouping result families into 2–3 intermediate muxes; (b) factor `shift_use_round`/`shift_arith` decodes into faster group bits (opcode[6:2] compares); (c) compute `shift_amt_int` lanes directly from `bmask_b_i`/`clpx_shift_i` without the 32-bit `shift_amt_norm` intermediate; (d) investigate whether the divider registers can drop their reset (reset fanout on 128 flops is a visible area/timing cost) since the TB only requires the state machine to be in IDLE after reset.

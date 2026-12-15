@@ -1,0 +1,39 @@
+# Summary
+
+## Final result
+`design.sv` — **PASS, 0/6782 check failures, area_delay_product = 2,070,530** (delay 501 ps, area 4130), vs. the `starting_point.v` reference at **4,624,409** (delay 1004 ps, area 4604). That's a **2.23×** improvement.
+
+## 1. What I tried and what worked best
+
+| file | idea | cost |
+|---|---|---|
+| `starting_point.v` | reference (PE mesh, 32-bit acc, `*`) | 4.62M |
+| `design_v1.sv` | folded formulation (bypass array) | FAIL |
+| `design_v2.sv` | reference structure + tapered 19-bit acc, dropped unused regs | 3.13M |
+| `design_v4.sv` | explicit Wallace PP tree + CPA in PE | 3.51M |
+| `design_v5.sv` | carry-save accumulation (2 vectors/row) + bottom CPA | 2.77M |
+| `design_v6.sv` | radix-4 Booth + tapered binary acc | 2.70M |
+| `design_v10.sv` | Booth recode of **stationary** weight, registered | 2.31M |
+| `design_v11.sv` | + PP at true 10-bit width then sign-extend | 2.28M |
+| `design_v16.sv` / **`design.sv`** | + carry vector bit 0 not stored (structurally zero) | **2.07M** |
+
+## 2. Highest-impact optimizations
+1. **Carry-save accumulation** (removing the accumulator CPA from the per-PE critical path; only one CPA at the column bottom): 3.51M → 2.77M, delay 796 → 574 ps.
+2. **Radix-4 Booth with the recode registered at load time**: since weights are stationary, the 12-bit `{neg, sel1, sel2}` code — not the 8-bit weight — shifts down the chain, taking recode logic off the critical path. Combined with carry-save: 2.41M.
+3. **19-bit accumulators** instead of 32-bit (true min: 8 × 2^14 needs 19 signed bits), sign-extended only at the port. Also the single biggest flip-flop reduction (~560 flops).
+4. **10-bit partial products then sign-extend** instead of muxing at full 19-bit width.
+5. Dropping the structurally-zero carry-vector bit 0 and the last column's unused east register.
+
+## 3. What didn't work
+- **Folded/bypass formulation** (`design_v1.sv`): only 21/6782 failures, all at mid-drain weight reloads — the original accumulates in-flight partial sums against the *newly reloaded* weights. The exact systolic schedule is part of the contract.
+- **Broadcast-activation with pre-delayed rows** (`design_v7.sv`, `design_v18.sv`) and **row-shared multiplicand** (`design_v12.sv`, `design_v19.sv`): same 21-failure signature — each PE must see a *different* activation, so the 2-D skew network is load-bearing.
+- **Tapered per-row CSA widths** (`design_v20.sv`): modular carry-save congruence breaks across width boundaries.
+- **Removing reset from datapath flops** (`design_v15.sv`): Yosys picked larger non-reset cells; area rose.
+- **Sklansky prefix CPA** (`design_v8.sv`): neutral (the CPA is no longer critical).
+- **target_delay**: 250 ps gave the best ADP (501 ps delay); 700 ps regressed to 2.30M; 800 ps regressed. Default 500 → 2.28M. Low target_delay is the right knob here.
+
+## 4. Lessons learned
+- Verify the *exact* timing semantics (which data reaches which PE) before restructuring: three failed variants all reproduced the identical 21-error signature, which was the tell that the skew/de-skew structure was contractual.
+- The critical path is `multiplier + accumulate` in one cycle; converting the accumulator to **carry-save** removes a full CPA from every PE and was worth more than any adder-topology tuning.
+- For a weight-stationary array, hoist all work that depends only on the weights (Booth recode) to load time and register the result.
+- Accumulator width is dictated by the true bound (`15 + ceil(log2(n+1))` bits), not by the 32-bit port width.

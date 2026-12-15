@@ -1,0 +1,458 @@
+`timescale 1ns/1ps
+//-----------------------------------------------------------------------------
+// jpeg_idct_2d : optimized 2-D IDCT, bit-exact vs. ultraembedded core_jpeg
+//   row pass (x, OUT_SHIFT=11) -> shift-register transpose -> col pass (y, 15)
+//-----------------------------------------------------------------------------
+module jpeg_idct_2d
+(
+     input           clk
+    ,input           rst
+    ,input           img_start_i
+    ,input           img_end_i
+    ,input           inport_valid_i
+    ,input  [ 15:0]  inport_data0_i
+    ,input  [ 15:0]  inport_data1_i
+    ,input  [ 15:0]  inport_data2_i
+    ,input  [ 15:0]  inport_data3_i
+    ,input  [  2:0]  inport_idx_i
+    ,output          outport_valid_o
+    ,output [ 31:0]  outport_data_o
+    ,output [  5:0]  outport_idx_o
+);
+
+//=============================================================================
+// Row pass
+//=============================================================================
+wire               x_valid;
+wire        [5:0]  x_k;
+wire signed [19:0] x_val;
+
+idct_pass #(.DW(16), .AW(18), .PW(29), .OW(32), .SHIFT(11), .OWW(20)) u_x
+(
+     .clk(clk)
+    ,.rst(rst)
+    ,.img_start_i(img_start_i)
+    ,.in_valid_i(inport_valid_i)
+    ,.in_idx_i(inport_idx_i)
+    ,.d0_i(inport_data0_i)
+    ,.d1_i(inport_data1_i)
+    ,.d2_i(inport_data2_i)
+    ,.d3_i(inport_data3_i)
+    ,.out_valid_o(x_valid)
+    ,.out_k_o(x_k)
+    ,.out_val_o(x_val)
+);
+
+//=============================================================================
+// Transpose : two 8x8x20 shift-register banks
+//=============================================================================
+reg [19:0] bank0 [0:7][0:7];
+reg [19:0] bank1 [0:7][0:7];
+
+reg        blk_ready0, blk_ready1;
+reg        wr_blk, rd_blk;
+reg        rd_active;
+reg [5:0]  rd_cnt;
+
+wire [2:0] wr_row  = x_k[5:3];
+wire       wr_done = x_valid && (x_k == 6'd63);
+
+wire wr_b0 = x_valid && !wr_blk;
+wire wr_b1 = x_valid &&  wr_blk;
+
+wire rd_shift = rd_active && (rd_cnt[2:0] == 3'd7) && (rd_cnt != 6'd63);
+wire sh_b0 = rd_shift && !rd_blk;
+wire sh_b1 = rd_shift &&  rd_blk;
+
+genvar gr, gc;
+generate
+for (gr = 0; gr < 8; gr = gr + 1) begin : g_row
+    wire w0 = wr_b0 && (wr_row == gr[2:0]);
+    wire w1 = wr_b1 && (wr_row == gr[2:0]);
+    wire e0 = w0 | sh_b0;
+    wire e1 = w1 | sh_b1;
+    for (gc = 0; gc < 8; gc = gc + 1) begin : g_col
+        if (gc == 7) begin : g_last
+            always @(posedge clk) begin
+                if (e0) bank0[gr][7] <= w0 ? x_val : 20'sd0;
+                if (e1) bank1[gr][7] <= w1 ? x_val : 20'sd0;
+            end
+        end else begin : g_mid
+            always @(posedge clk) begin
+                if (e0) bank0[gr][gc] <= bank0[gr][gc+1];
+                if (e1) bank1[gr][gc] <= bank1[gr][gc+1];
+            end
+        end
+    end
+end
+endgenerate
+
+wire signed [19:0] col0 = rd_blk ? bank1[0][0] : bank0[0][0];
+wire signed [19:0] col1 = rd_blk ? bank1[1][0] : bank0[1][0];
+wire signed [19:0] col2 = rd_blk ? bank1[2][0] : bank0[2][0];
+wire signed [19:0] col3 = rd_blk ? bank1[3][0] : bank0[3][0];
+wire signed [19:0] col4 = rd_blk ? bank1[4][0] : bank0[4][0];
+wire signed [19:0] col5 = rd_blk ? bank1[5][0] : bank0[5][0];
+wire signed [19:0] col6 = rd_blk ? bank1[6][0] : bank0[6][0];
+wire signed [19:0] col7 = rd_blk ? bank1[7][0] : bank0[7][0];
+
+wire [2:0] y_beat = rd_cnt[2:0];
+wire       y_even = (y_beat == 3'd0) | (y_beat == 3'd2) |
+                    (y_beat == 3'd5) | (y_beat == 3'd7);
+
+wire signed [19:0] y_d0 = y_even ? col0 : col1;
+wire signed [19:0] y_d1 = y_even ? col2 : col3;
+wire signed [19:0] y_d2 = y_even ? col4 : col5;
+wire signed [19:0] y_d3 = y_even ? col6 : col7;
+
+// ---- block handshake / read FSM ----
+reg        blk_ready0_n, blk_ready1_n, wr_blk_n;
+reg        rd_active_n, rd_blk_n;
+reg [5:0]  rd_cnt_n;
+
+always @ *
+begin
+    blk_ready0_n = blk_ready0;
+    blk_ready1_n = blk_ready1;
+    wr_blk_n     = wr_blk;
+    rd_active_n  = rd_active;
+    rd_blk_n     = rd_blk;
+    rd_cnt_n     = rd_cnt;
+
+    if (wr_done) begin
+        if (!wr_blk) blk_ready0_n = 1'b1; else blk_ready1_n = 1'b1;
+        wr_blk_n = ~wr_blk;
+    end
+
+    if (rd_active) begin
+        if (rd_cnt == 6'd63) begin
+            rd_active_n = 1'b0;
+            if (!rd_blk) blk_ready0_n = 1'b0; else blk_ready1_n = 1'b0;
+            rd_blk_n = ~rd_blk;
+        end else
+            rd_cnt_n = rd_cnt + 6'd1;
+    end else begin
+        if (rd_blk ? blk_ready1_n : blk_ready0_n) begin
+            rd_active_n = 1'b1;
+            rd_cnt_n    = 6'd0;
+        end
+    end
+end
+
+always @(posedge clk)
+if (rst) begin
+    blk_ready0 <= 1'b0; blk_ready1 <= 1'b0;
+    wr_blk     <= 1'b0; rd_blk      <= 1'b0;
+    rd_active  <= 1'b0; rd_cnt      <= 6'd0;
+end else if (img_start_i) begin
+    blk_ready0 <= 1'b0; blk_ready1 <= 1'b0;
+    wr_blk     <= 1'b0; rd_blk      <= 1'b0;
+    rd_active  <= 1'b0; rd_cnt      <= 6'd0;
+end else begin
+    blk_ready0 <= blk_ready0_n;
+    blk_ready1 <= blk_ready1_n;
+    wr_blk     <= wr_blk_n;
+    rd_blk     <= rd_blk_n;
+    rd_active  <= rd_active_n;
+    rd_cnt     <= rd_cnt_n;
+end
+
+//=============================================================================
+// Column pass
+//=============================================================================
+wire        [5:0]  y_k;
+wire signed [17:0] y_val;
+
+idct_pass #(.DW(20), .AW(21), .PW(32), .OW(32), .SHIFT(15), .OWW(18)) u_y
+(
+     .clk(clk)
+    ,.rst(rst)
+    ,.img_start_i(img_start_i)
+    ,.in_valid_i(rd_active)
+    ,.in_idx_i(y_beat)
+    ,.d0_i(y_d0)
+    ,.d1_i(y_d1)
+    ,.d2_i(y_d2)
+    ,.d3_i(y_d3)
+    ,.out_valid_o(outport_valid_o)
+    ,.out_k_o(y_k)
+    ,.out_val_o(y_val)
+);
+
+assign outport_data_o = {{14{y_val[17]}}, y_val};
+assign outport_idx_o  = {y_k[2:0], y_k[5:3]};
+
+endmodule
+
+//=============================================================================
+// 1-D pass core : factorized AAN-style IDCT, original 8-beat schedule
+//=============================================================================
+module idct_pass #(
+     parameter DW    = 16,
+     parameter AW    = 18,
+     parameter PW    = 29,
+     parameter OW    = 32,
+     parameter SHIFT = 11,
+     parameter OWW   = 20
+)(
+     input                    clk
+    ,input                    rst
+    ,input                    img_start_i
+    ,input                    in_valid_i
+    ,input  [2:0]             in_idx_i
+    ,input  signed [DW-1:0]   d0_i
+    ,input  signed [DW-1:0]   d1_i
+    ,input  signed [DW-1:0]   d2_i
+    ,input  signed [DW-1:0]   d3_i
+    ,output                   out_valid_o
+    ,output [5:0]             out_k_o
+    ,output signed [OWW-1:0]  out_val_o
+);
+
+localparam signed [12:0] C1 = 4017;
+localparam signed [12:0] C2 = 3784;
+localparam signed [12:0] C3 = 3406;
+localparam signed [12:0] C4 = 2896;
+localparam signed [12:0] C5 = 2276;
+localparam signed [12:0] C6 = 1567;
+localparam signed [12:0] C7 = 799;
+
+wire signed [AW-1:0] b0 = d0_i;
+wire signed [AW-1:0] b1 = d1_i;
+wire signed [AW-1:0] b2 = d2_i;
+wire signed [AW-1:0] b3 = d3_i;
+
+// ---------------- stage 0 : operand capture ----------------
+reg signed [AW-1:0] i0;
+reg signed [AW-1:0] ma0, ma1, ma2, ma3, ma4;
+reg signed [12:0]   mb0, mb1, mb2, mb3, mb4;
+
+always @(posedge clk)
+if (rst) begin
+    i0  <= 0;
+    ma0 <= 0; ma1 <= 0; ma2 <= 0; ma3 <= 0; ma4 <= 0;
+    mb0 <= 0; mb1 <= 0; mb2 <= 0; mb3 <= 0; mb4 <= 0;
+end else begin
+    case (in_idx_i)
+    3'd0: begin
+        i0  <= b0 + b2;
+        ma0 <= b1; mb0 <= C2;
+        ma1 <= b3; mb1 <= C6;
+    end
+    3'd1: begin
+        ma0 <= b0; mb0 <= C1;
+        ma1 <= b3; mb1 <= C7;
+        ma2 <= b2; mb2 <= C5;
+        ma3 <= b1; mb3 <= C3;
+        ma4 <= i0; mb4 <= C4;
+    end
+    3'd2: begin
+        i0 <= b0 - b2;
+    end
+    3'd3, 3'd4: begin
+        ma0 <= b0; mb0 <= C7;
+        ma1 <= b3; mb1 <= C1;
+        ma2 <= b2; mb2 <= C3;
+        ma3 <= b1; mb3 <= C5;
+    end
+    3'd5: begin
+        ma0 <= b1; mb0 <= C6;
+        ma1 <= b3; mb1 <= C2;
+        ma4 <= i0; mb4 <= C4;
+    end
+    default: ;
+    endcase
+end
+
+// ---------------- stage 1/2 : multipliers ----------------
+reg signed [PW-1:0] mq0, mq1, mq2, mq3, mq4;
+reg signed [PW-1:0] m0,  m1,  m2,  m3,  m4;
+
+always @(posedge clk)
+if (rst) begin
+    mq0 <= 0; mq1 <= 0; mq2 <= 0; mq3 <= 0; mq4 <= 0;
+    m0  <= 0; m1  <= 0; m2  <= 0; m3  <= 0; m4  <= 0;
+end else begin
+    mq0 <= ma0 * mb0;
+    mq1 <= ma1 * mb1;
+    mq2 <= ma2 * mb2;
+    mq3 <= ma3 * mb3;
+    mq4 <= ma4 * mb4;
+    m0 <= mq0; m1 <= mq1; m2 <= mq2; m3 <= mq3; m4 <= mq4;
+end
+
+// ---------------- valid / index pipeline ----------------
+reg       v0, v1, v2, v3;
+reg [2:0] x0, x1, x2, x3;
+
+always @(posedge clk)
+if (rst) begin
+    v0<=1'b0; v1<=1'b0; v2<=1'b0; v3<=1'b0;
+    x0<=3'd0; x1<=3'd0; x2<=3'd0; x3<=3'd0;
+end else begin
+    v0 <= in_valid_i; x0 <= in_idx_i;
+    v1 <= v0;         x1 <= x0;
+    v2 <= v1;         x2 <= x1;
+    v3 <= v2;         x3 <= x2;
+end
+
+// ---------------- stage 3 : butterfly ----------------
+reg signed [OW-1:0] o_s5, o_s6, o_s7;
+reg signed [OW-1:0] o_t0, o_t1, o_t2, o_t3, o_t4, o_t7;
+
+wire signed [OW-1:0] mw0 = m0;
+wire signed [OW-1:0] mw1 = m1;
+wire signed [OW-1:0] mw2 = m2;
+wire signed [OW-1:0] mw3 = m3;
+wire signed [OW-1:0] mw4 = m4;
+
+// odd-part differences, evaluated at beat 5 (values from beat 1 & beat 4)
+wire signed [OW-1:0] p1 = o_s7 + o_s5;   // s7 + s5
+wire signed [OW-1:0] p2 = o_s6 + o_t0;   // s6 + s4
+wire signed [OW-1:0] p3 = o_s7 + o_t0;   // s7 + s4
+wire signed [OW-1:0] p4 = o_s6 + o_s5;   // s6 + s5
+wire signed [OW-1:0] d65_c = p1 - p2;    // t6 - t5
+wire signed [OW-1:0] d56_c = p3 - p4;    // t5 + t6
+
+reg signed [OW-1:0] d65, d56;
+
+// 3:2 compressor tree for x*181 (32-bit wrap)
+function automatic [63:0] csa181(input signed [31:0] x);
+    reg [31:0] t1, t2, t3, t4, t5;
+    reg [31:0] s1, c1, s2, c2, s3, c3;
+    begin
+        t1 = x <<< 7;
+        t2 = x <<< 5;
+        t3 = x <<< 4;
+        t4 = x <<< 2;
+        t5 = x;
+        s1 = t1 ^ t2 ^ t3;
+        c1 = ((t1 & t2) | (t1 & t3) | (t2 & t3)) << 1;
+        s2 = s1 ^ c1 ^ t4;
+        c2 = ((s1 & c1) | (s1 & t4) | (c1 & t4)) << 1;
+        s3 = s2 ^ c2 ^ t5;
+        c3 = ((s2 & c2) | (s2 & t5) | (c2 & t5)) << 1;
+        csa181 = {s3, c3};
+    end
+endfunction
+
+reg  [31:0] s3_65, c3_65, s3_56, c3_56;
+reg  signed [31:0] p65, p56;
+
+wire signed [31:0] d65_e = d65;
+wire signed [31:0] d56_e = d56;
+
+always @(posedge clk)
+if (rst) begin
+    o_s5 <= 0; o_s6 <= 0; o_s7 <= 0;
+    o_t0 <= 0; o_t1 <= 0; o_t2 <= 0; o_t3 <= 0;
+    o_t4 <= 0; o_t7 <= 0;
+    d65 <= 0; d56 <= 0;
+    s3_65 <= 0; c3_65 <= 0; s3_56 <= 0; c3_56 <= 0;
+    p65 <= 0; p56 <= 0;
+end else begin
+    case (x2)
+    3'd0: begin
+        o_t3 <= mw0 + mw1;
+    end
+    3'd1: begin
+        o_s7 <= mw0 + mw1;
+        o_s6 <= mw2 + mw3;
+        o_t0 <= mw4;
+    end
+    3'd2: begin
+        o_t0 <= o_t0 + o_t3;
+        o_t3 <= o_t0 - o_t3;
+        o_t7 <= o_s6 + o_s7;
+    end
+    3'd3: begin
+        o_t4 <= (mw0 - mw1) + (mw2 - mw3);
+    end
+    3'd4: begin
+        o_t0 <= mw0 - mw1;
+        o_s5 <= mw2 - mw3;
+    end
+    3'd5: begin
+        o_t3 <= mw0 - mw1;
+        o_t4 <= mw4;
+        d65  <= d65_c;
+        d56  <= d56_c;
+    end
+    3'd6: begin
+        o_t1 <= o_t4 + o_t3;
+        o_t2 <= o_t4 - o_t3;
+        {s3_65, c3_65} <= csa181(d65_e);
+        {s3_56, c3_56} <= csa181(d56_e);
+    end
+    default: begin
+        p65 <= s3_65 + c3_65;
+        p56 <= s3_56 + c3_56;
+    end
+    endcase
+end
+
+// ---------------- stage 4 : output capture ----------------
+reg signed [OWW-1:0] bout [0:7];
+reg signed [OWW-1:0] bout_tmp;
+
+// truncate-toward-zero scaling: (p>>>8) + (p<0 && p[7:0]!=0)
+wire signed [31:0] q65 = p65 >>> 8;
+wire signed [31:0] q56 = p56 >>> 8;
+wire               i65 = p65[31] & (|p65[7:0]);
+wire               i56 = p56[31] & (|p56[7:0]);
+
+wire signed [31:0] r_s5 = q65 + {31'd0, i65};
+wire signed [31:0] r_s6 = q56 + {31'd0, i56};
+
+wire signed [OW-1:0] sum0 = o_t0 + o_t7;
+wire signed [OW-1:0] sum1 = o_t0 - o_t7;
+wire signed [OW-1:0] sum2 = o_t3 + o_t4;
+wire signed [OW-1:0] sum3 = o_t3 - o_t4;
+wire signed [OW-1:0] sum4 = o_t2 + r_s5;
+wire signed [OW-1:0] sum5 = o_t2 - r_s5;
+wire signed [OW-1:0] sum6 = o_t1 + r_s6;
+wire signed [OW-1:0] sum7 = o_t1 - r_s6;
+
+always @(posedge clk)
+if (rst) begin
+    bout[0]<=0; bout[1]<=0; bout[2]<=0; bout[3]<=0;
+    bout[4]<=0; bout[5]<=0; bout[6]<=0; bout[7]<=0;
+    bout_tmp <= 0;
+end else if (v3) begin
+    if (x3 == 3'd3) begin
+        bout[0]  <= sum0 >>> SHIFT;
+        bout_tmp <= sum1 >>> SHIFT;
+        bout[3]  <= sum2 >>> SHIFT;
+        bout[4]  <= sum3 >>> SHIFT;
+    end
+    if (x3 == 3'd6)
+        bout[7] <= bout_tmp;
+    if (x3 == 3'd7) begin
+        bout[2] <= sum4 >>> SHIFT;
+        bout[5] <= sum5 >>> SHIFT;
+        bout[1] <= sum6 >>> SHIFT;
+        bout[6] <= sum7 >>> SHIFT;
+    end
+end
+
+reg [7:0] valid_q;
+reg [5:0] ptr_q;
+
+always @(posedge clk)
+if (rst) begin
+    valid_q <= 8'b0;
+    ptr_q   <= 6'd0;
+end else if (img_start_i) begin
+    valid_q <= 8'b0;
+    ptr_q   <= 6'd0;
+end else begin
+    valid_q <= {valid_q[6:0], v3};
+    if (valid_q[6])
+        ptr_q <= ptr_q + 6'd1;
+end
+
+assign out_valid_o = valid_q[6];
+assign out_k_o     = ptr_q;
+assign out_val_o   = bout[ptr_q[2:0]];
+
+endmodule

@@ -1,0 +1,25 @@
+## Summary
+
+**Best passing design:** `starting_point.sv` — PASS, area_delay_product = **630,607** (baseline was 645,629; ~2.3% improvement).
+
+### 1. Approaches tried
+- **Baseline** (`starting_point.sv`): PASS, cost 645,629 (area 441.5, delay 1462 ps).
+- **target_delay sweep** on the baseline: 2500 ps → 715,264 (worse); 500 ps (default) → 645,629; 150 ps → identical to 500 ps (design delay is not constraint-driven). Conclusion: `target_delay` is a minor knob here; the RTL structure is the real lever.
+- **Replaced the two synthesized `+` operators with explicit parallel-prefix (Sklansky) adders** (`alu_pfx_add`, 36-bit for the main adder and 32-bit for the rounding adder). This was the only change that actually reduced cost: delay 1462 → 1415 ps, area 441.5 → 445.6, product 645,629 → **630,607**.
+- **Unified lane-aware barrel shifter** (`alu_shifter`, one shared structure for 32/16/8-bit modes + rotate): functionally PASS but regressed area (445.6 → 467.8) and delay (1415 → 1431). Reverted.
+- **32-bit lane-partitioned adder** (`alu_lane_add`, replacing the upstream 36-bit "gap bit" encoding with per-lane forced carries + a `cin` fold): last edit made (fixing the gap-force vector width from 34→32 bits and the CLIP sign to `a[35]^b[35]^cout`). **This edit was never re-evaluated** — the session ended right after it, so it should be verified/kept only if it passes.
+
+### 2. Most impactful optimization
+- Explicit parallel-prefix adders (Sklansky) instead of inferred ripple/carry chains: ~47 ps delay reduction and ~+4 area units → net −15,000 in area_delay_product. Since the metric is delay-dominated (delay 1415 ps vs. required 500 ps, i.e. timing is not met and area is cheap), any change that shortens the operator→result critical path pays off even if it costs some area.
+
+### 3. What didn't work / caused regressions
+- `alu_shifter`: replacing three separate per-mode shifters with one shared shifter with a rotate mux (`in >> a | in << (32-a)`) cost a second barrel shifter and extra mode muxing; net area+delay regression. Reverted to the original three-shifter formulation.
+- Two functional bugs found and fixed along the way:
+  - CLIP's `adder_result_expanded[36]` is the sign of the **37-bit** signed sum; when I dropped that vector I had to reproduce it exactly as `a[35] ^ b[35] ^ cout` (not the simpler `g | (p & ~cout)` form).
+  - The lane-forced-carry vector must be exactly 32 bits (I initially emitted 34-bit concatenations, corrupting lane 2/3 results).
+
+### 4. Lessons learned / next time
+- Get a local copy of the baseline under a distinct filename (e.g. `base.sv`) *before* editing — I edited `starting_point.sv` in place and had to re-edit to revert. Keep `design.sv` as the evaluated variant and archive passing versions.
+- Verify each micro-edit with an evaluation immediately; the last edit (lane adder) is unverified and must be checked first thing.
+- Timing is 3× over budget, so the remaining large wins are structural: shorten the operator→result path by precomputing control signals (`adder_op_b_negate`, `shift_left`, `shift_arithmetic`, `shift_use_round`, `cmp_signed`) as one-hot decodes of `operator_i` instead of chains of 7-bit comparisons, and consider a single unified adder/shifter path rather than two chained adders (adder → rounding adder → shifter is the critical path).
+- Also consider reducing the expensive `bmask` construction (`(~(32'hFFFFFFFE << a)) << b`) with thermometer/shift-by-decode logic, and sharing the divider's `ff_one` tree.

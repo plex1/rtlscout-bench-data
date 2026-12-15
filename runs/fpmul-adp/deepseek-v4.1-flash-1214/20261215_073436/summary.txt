@@ -1,0 +1,39 @@
+## Summary
+
+**Final result: PASS, ADP = 79,876 (delay 917 ps, area 87.1)** — a 45% improvement over the 145,429 baseline (`starting_point.v`).
+
+### 1. Approaches tried, what worked best
+
+| Version | Key idea | ADP |
+|---|---|---|
+| `starting_point.v` | reference (unpack → mult → 22-bit LZC → 2 shifters → round) | 145,429 |
+| `design_v2.sv` | single right-shifter, LZC of the product, subnormal handled as a smaller shift | 132,767 |
+| `design_v3.sv` | **leading-one index of each operand computed from the inputs, in parallel with the multiplier**; shift amount `S0 = max(26-exp_sum, isum-10)` known early; only 1 unknown bit (`delta`) | 105,758 |
+| `design_v5.sv` | both `delta` branches computed in parallel, delta mux last | 92,660 |
+| `design_v8.sv` | exponent candidates (`delta+carry` = 0,1,2) with subnormal/overflow folded in early | 85,474 |
+| `design_v12.sv` | leading-one index taken from raw mantissa bits (normal = constant 10), decoupled from the exponent-zero detect | 84,607 |
+| `design_v14.sv` | 3-stage (4:1 mux) barrel shifter instead of 5-stage 2:1 | 82,755 |
+| `design.sv` | final = v14 + cleanups | **79,876** |
+
+`design.sv` is the final file; `design_v14.sv` is functionally identical (slightly worse synthesis luck).
+
+### 2. Optimizations with the most impact
+- **Moving the leading-zero detection off the critical path**: computing the operand MSB index from the inputs (in parallel with the 11×11 multiply) instead of LZC-ing the 22-bit product. This let the shifter start as soon as the product is ready and reduced the normalisation uncertainty to a single bit (`delta`), resolved by a late 2:1 window mux. Worth ~40k ADP.
+- **Folding all special cases + overflow into three *early* exponent candidates** (`V00/V01/V11` selected by `delta,carry`), turning the whole pack stage into one 4:1 mux. Worth ~10k.
+- **Thermometer/mask sticky → sticky from the shifter's discarded bits** (removed the 22-bit mask + OR tree).
+- **3-stage 4:1 barrel shifter** instead of 5-stage 2:1 (saved ~20 ps and a bit of area).
+- **Parallel-prefix / direct-reduction rounding increment** (`&M[k-1:0]`) instead of a ripple incrementer.
+
+### 3. What didn't work
+- `design_v9.sv` thermometer-based leading-one encoder: lint error (`|v[10:j]` with variable index) and slower.
+- `design_v15.sv` duplicating the whole rounding path for both delta branches: reduced area (84.8) but widened the reduction gates and *increased* delay → 87,081 ADP.
+- `design_v17.sv` precomputing `exp_sum-35/34/33` and doing 3 late adders: lower delay (958) but much larger area (92.6) → 88,699 ADP.
+- Several bugs found and fixed: overflow test must be `>=31` (not `==63`), `s_nrm = isum - 10` / `K = 35 - exp_sum - isum`, subnormal test needs `>=`, `outA` must stay 24 bits wide, and a latent `ovf_m` bug where `T==65`/`T==66` cases in `design_v8`–`v13` were masked by the already-31 exponent value.
+- `target_delay` sweeps (500/700/1000/1500) gave identical or slightly worse ADP — the RTL structure is the real lever.
+
+### 4. Lessons learned
+- For a 16-bit FP multiply, the **product's leading-one position can be derived from the operand mantissas** — this removes the LZC from the critical path entirely and is by far the biggest structural win.
+- Keep the tail shallow: precompute *all* exponent/overflow/special candidates early and make the last stage a pure mux.
+- Wide reduction trees (`&M[9:0]`, `|E[15:0]`) synthesise into slow wide gates — prefer balanced 2-input prefix trees or thermometer masks where delay matters.
+- Do the functional debugging with small hand-checked vectors before running the 18.9 M-vector test (each eval costs a step).
+- Next time: try (a) a mask-based sticky computed from `S0` (ready before the product) with the *prefix-AND* prefix tree rather than wide reductions, and (b) splitting the multiply into partial-product groups with a shorter final add, since the multiplier adder chain is now the dominant path (~370 ps of the 917 ps).

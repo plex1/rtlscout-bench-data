@@ -1,0 +1,34 @@
+## Summary
+
+### Result
+**Best design: `design_v8.sv` — PASS, cost 736,918 area_delay_product** (delay 808ps, area 911), vs. baseline `starting_point.v` at 968,045 (delay 910ps, area 1064). That's a **24% cost reduction**.
+
+### 1. Approaches tried (in order)
+| File | Idea | Result |
+|---|---|---|
+| `design_v1` | Full rewrite: simple `*` instead of radix-4 Booth multipliers; XOR+popcount instead of 17 × 20-bit two's-complement negates; flat 3:2 CSA tree; `posit_dec`/`posit_enc` rewritten with compact LUT-free barrel shifters | 956k (PASS) |
+| `design_v2` | Rebalanced stages: 3 CSA levels in S2, rest+CPA in S3; split encoder shift | 832k |
+| `design_v3` | Moved abs() into S3 | 834k |
+| `design_v4` | **Dropped sign-extension bits from CSA operands** (ACCW 20→19) using a popcount correction term `popcnt - popcnt·2^14` | 795k |
+| `design_v5/6/7` | Split max-tree across S1/S2; moved LZC into S4; progressive-width shifter | 884–968k (worse) |
+| `design_v8` | **3-way max tree** (3 levels instead of 5) on top of v4 | **736k ← best** |
+| `design_v9/10` | CSA split 2/4 and 3/3 across S2/S3 | 781k / 784k |
+| `design_v11` | Move exponent-diff into S1 | 903k |
+
+### 2. Optimizations with the most impact
+- **3-way max tree (`max3`)**: single biggest win (795k → 736k). Replacing the 5-level binary comparator tree with three parallel compares + 2:1 mux per node cut 2 levels off the critical path.
+- **Removing the per-lane negate** (`mantissa_comp` 17 × 20-bit `~x+1`) in favor of `x ^ {s}` plus a 5-bit popcount correction: huge area and delay win, and enabled the narrower ACCW=19.
+- **Replacing the Booth multipliers** with plain `*` on 4-bit operands (8-bit product) — far smaller than the 4×4 Booth wallace tree.
+- **Folding XOR into the align stage** and **shifting the CSA tree across pipeline boundaries** so no stage dominates.
+
+### 3. What didn't work
+- Splitting the max tree across two pipeline registers (`v5`, `v7`) — the extra register and re-fetch cost more than the balance gained.
+- Moving the LZC into S4 (`v6`) — overloaded the final stage (encoder + lzc together = 1030ps).
+- Moving exponent-diff into S1 (`v11`) — S1 (max tree + subtract) became the 1016ps critical path.
+- Balanced CSA splits (`v9`, `v10`) — the 4/2 split of v8 was actually the sweet spot; extra levels in the align stage hurt.
+
+### 4. Lessons / would do differently
+- The **critical path was always a "deep tree in one stage"** problem, not an area problem. Finding the 3-way max tree took several iterations; I should have tried **k-way (3/4-way) reduction trees** for *both* the max tree and the CSA tree immediately after the first PASS, since that's where the delay lives.
+- The **encoder** (S5) and **align** (S2) stages were never the bottleneck in v8 — good sign the balance is right.
+- Bit-exactness pitfalls encountered (all fixed): wrong slice widths on the mantissa sticky window, popcount needing 5 bits (max 17), the encoder's `({rgem,1'b0} >> t)` formulation, and LZC tree slice widths `[-1:0]` at leaf level.
+- **Next time**: try `target_delay` sweeps on the best design (only tried 500/1500 on the baseline), and consider a 4-way max tree + a deeper 4:2 compressor (5:3 counter) CSA to compress 18→2 in fewer levels than pure 3:2.

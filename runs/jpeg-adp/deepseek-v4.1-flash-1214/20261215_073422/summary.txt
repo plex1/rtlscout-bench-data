@@ -1,0 +1,29 @@
+## Summary
+
+### Final result
+Best passing design: **`design7.sv`** — `area_delay_product = 3.662e+06` (delay 960 ps, area 3813 µm²), vs. the provided `starting_point.v` baseline at **9.497e+06** → **2.6× improvement**, 100% correctness (20672/20672 checks).
+
+### 1. Approaches tried
+- **`design.sv`** — fully combinational 1-D IDCT (no pipeline), shift-register transpose. Passed, but delay blew up to 2743 ps (one big combinational cone) → cost 9.72M, *worse* than baseline.
+- **`design2.sv`** — same datapath, pipelined into 5 stages with `*`-operator constant multipliers → 5.06M. First big win.
+- **`design5.sv`** — refactored into a reusable `idct1d_pipe` module with narrowed intermediate widths (PW/SW/TW params), explicit shift-register columns for the transpose → 3.90M.
+- **`design6.sv`** — split each constant multiply into two partial-product registers (`K = K_hi*64 + K_lo`) to halve multiplier depth → 3.80M.
+- **`design7.sv` (best)** — replaced generic `*` with hand-written **CSD shift-add constant multipliers** (`m4017`, `m3784`, … as functions) and merged the t-stage into the pre-combine stage (one fewer pipeline stage, fewer flops) → **3.66M**.
+- **`design8.sv`** (in progress, not yet passing) — merged product+sum stages and switched the transpose to a **parallel column read** (all 8 rows of a column at once, no read mux, no `g` buffer). Left with a column-timing bug when the step budget ran out.
+
+### 2. Optimizations that had the most impact
+1. **Pipelining the 1-D passes** (the single biggest win: 9.72M → 5.06M). The IDCT has huge combinational depth; splitting it across the 8-cycle-per-row/column budget was essential.
+2. **Narrowing intermediate registers** (PW/SW/TW/OW parameters; 20-bit transpose entries, 17-bit outputs) — registers dominated area.
+3. **CSD constant multipliers instead of `*`** — Yosys maps `a * const` to a generic multiplier; explicit shift-add trees are both smaller and faster.
+4. **Shift-register transpose** instead of the original dual-port RAMs with 32-bit words and mux decode — the original's 32×32 RAM read mux was the baseline's critical path (2222 ps).
+
+### 3. What didn't work / regressions
+- Removing the pipeline (`design.sv`) made delay *worse* even though area dropped — area×delay is dominated by delay here.
+- `target_delay` sweep: 1000 ps gave 3.83M (slightly worse than default 500 ps → 3.66M); the tool over-optimizes area at high targets. Low targets did not help either since the design is already delay-bound.
+- `design6`'s partial-product split helped delay but added 28 registers per multiplier (14 multipliers × 2 passes) — net only ~2% gain; CSD was better.
+- `design8`'s parallel column read has a scheduling bug: `col_w` is consumed one cycle after `rd_col` changes, and 9 cycles/column overruns the 64-cycle block budget (`col_cnt == 4'd8` path). Needs the column captured into registers at the same edge as `y_go`.
+
+### 4. Lessons learned / next steps
+- The schedule is fixed and tight: **8 cycles per row (x-pass) and 8 cycles per column (y-pass)**, with ≥2 idle cycles between 64-beat blocks. Pipeline depth is free up to ~5–6 stages; beyond that it starts to collide with the read/write cadence.
+- Remaining headroom is in **`design8.sv`**: fixing the column timing (capture `col_w` into `g` on the `y_go` edge, keep exactly 8 cycles/column by issuing `y_go` on `col_cnt == 3'd7` and advancing `rd_col` on the same edge) should remove the 16:1 read mux and 160 `g` flops, plausibly landing near ~3.0–3.3M.
+- Further ideas not yet tried: sharing one multiplier bank between the x and y passes (they are never active in the same cycle), and trimming the 32-bit `s`/`t`/`u` registers to the true dynamic range (analysis showed ~28 bits suffices for the row pass).

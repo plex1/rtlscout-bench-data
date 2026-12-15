@@ -1,0 +1,38 @@
+## Summary
+
+**Final result: PASS (0/18,874,371 errors), area_delay_product = 83,483** — a 42% reduction from the starting point's 145,429 (area 89.0, delay 938 ps; baseline was area 108.7, delay 1338 ps). Best file is `design.sv` (identical to `design16.sv`).
+
+### 1. Approaches tried and what worked
+
+| File | Idea | Result |
+|---|---|---|
+| `starting_point.v` | reference 2-shifter (normal + subnormal) design | 145,429 |
+| `design2.sv` | unified single shifter, post-multiply LZC | 150,820 (worse delay) |
+| `design4.sv` | **shift amount derived from inputs** (LZC of `m_a`,`m_b`), one right shifter + 1-bit fixup | 106,429 |
+| `design5/10/15/17` | explicit CSA tree + Sklansky prefix final adder for the significand multiply | 91k–99k (no gain) |
+| `design6.sv` | prefix-AND rounding incrementer, early overflow flags | 102,235 |
+| `design8/9.sv` | LZC from fraction bits only, carry-select exponent/frac | 95,474 |
+| `design11.sv` | fast group priority-encoder LZC on `{~ez,f}` (no +1 increment) | 91,310 |
+| `design13.sv` | **shifter reordered largest-shift-first** so sticky ORs overlap the remaining stages | 88,822 |
+| `design16.sv` → `design.sv` | `h=|e` as hidden bit (removes exponent-zero decode from the multiply path), shared fraction OR-groups for LZC and `fz`, narrowed `t0`/`B5` arithmetic, merged output masking | **83,483** |
+
+### 2. Highest-impact optimizations
+
+- **Computing the normalisation shift from the inputs** rather than from the product's leading zeros: `k = 20-Q+p21` with `Q = lz(m_a)+lz(m_b)`. This removes the whole LZC-after-multiplier stage from the critical path and collapses the two shifter networks of the reference into one right shifter plus a 1-bit "extra" shift.
+- **Driving the multiplier's hidden bit from `|e_a` / `|e_b`** (an OR5, no zero-detect decode) — this was the literal start of the critical path in every earlier version.
+- **Barrel shifter ordered largest-shift-first**, with per-stage sticky reduction, so sticky OR-trees overlap the remaining mux stages.
+- **Prefix-AND rounding incrementer** and **carry-select exponent/frac** (both rounding-carry cases precomputed, `cy` only drives a mux), with output masking folded into the select.
+- Sticky-in-one-shifter also makes subnormal results free: `sub_res = (t0 <= 0)` selects shift `26-esum` and exponent base 0, with a rounding carry into the hidden bit promoting to exponent 1.
+
+### 3. What didn't work
+
+- **Explicit CSA tree / Sklansky final adder** (designs 5, 10, 15, 17): consistently 5–10% worse than Yosys's own `*` mapping, both in area and delay. Yosys's array multiplier + ripple-carry was already well balanced for this width.
+- **Splitting 11×11 into 10×10 + hidden-bit correction rows** (design7): no gain, extra adders.
+- **Hand-decomposing wide gates** into 2-input trees (design12): regression (97,634 vs 91,310) — Yosys already maps AOI/OAI compound gates better than my manual factoring.
+- **Timing-constraint sweeps**: `target_delay=250` gave byte-identical netlist to 500; `target_delay=1400` only traded delay for area (119,123, worse). Not a useful lever here — RTL structure dominates.
+- Two self-inflicted bugs worth noting: the subnormal rounding carry into the hidden bit must increment the exponent field (fixed in `design2`), and `fz` must be computed from fraction bits only (the hidden-bit group OR must not feed it).
+
+### 4. Lessons learned / next steps
+
+- For this design the critical path is **input exponent decode → 11×11 multiply → right shifter → rounding carry → output mux**; the multiplier itself is ~40% of the path and Yosys maps it well, so effort is best spent on everything *around* it (early shift-amount derivation, sticky placement, carry-select tails).
+- Next things I would try: (a) fold the `sel` (extra-shift) selection into the shifter rather than a post-mux, so `ve[12:1]` selection is on the shifter's last stage; (b) compute `p21` speculatively for both `sel` cases in parallel with the final shifter stage to shorten the tail; (c) try computing `guard`/`sticky` directly from `prod` bits indexed by `M0` (mux instead of shifting those bits) so rounding logic starts earlier; (d) re-verify that `design2.sv`-style "single exponent datapath" cannot beat the current front-end now that the LZC is input-side.

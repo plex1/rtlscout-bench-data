@@ -1,0 +1,36 @@
+## Summary
+
+### Result
+Best: `design_v4.sv` — PASS, area_delay_product = **682,800** (area 884.7, delay 771.8 ps), vs. the starting point at 968,044 (area 1063.5, delay 910 ps). ~29% ADP reduction, 100% bit-exact over all 2M vectors.
+
+### 1. Approaches tried
+| file | key idea | ADP |
+|---|---|---|
+| `starting_point.v` | baseline | 968,044 |
+| `design_v1.sv` | rewrite: tree-mapped max via unsigned-biased compare, XOR-mask + popcount sign folding | 829,115 |
+| `design_v2.sv` | all-pairs max4 tree, Sklansky prefix add, flop slimming | (latency bug) |
+| `design_v3.sv` | corrected 5-stage split, `padd` prefix adder, `lzc` for normalization | 817,157 |
+| `design_v4.sv` | **best**: rebalanced schedule, hybrid max4/max5 tree, popcount correction, merged round+negate encoder | **682,800** |
+| `design_v5/v6/v7/v8/v9.sv` | schedule re-splits, fast thermometer `lzc19`, prefix subtractors, `pinc` abs, precomputed encoder shift | 689k–772k |
+
+### 2. Optimizations with the most impact
+- **Replacing the reference's signed comparator tree with an unsigned `max` on bias-flipped exponents** (`{~e[6], e[5:0]}`). The reference's `comparator` is a magnitude-max, which is exactly unsigned max on biased values — associative, so a plain max4/max5 tree replaces the recursive `comp_tree`. This removed the whole 17-way comparator-tree delay that was the original critical path (910 → 771 ps) and cut area.
+- **Folding per-lane two's-complement into XOR-masking plus a popcount constant**: `sum(x_i) = Σ(masked_i) + pc` where `masked_i = x_i ^ {14{sign_i}}`, plus `pc<<14` and `-pc<<14` terms. This eliminated 17 20-bit incrementers.
+- **Hybrid all-pairs `max4`/`max5` blocks** (6 or 10 pairwise `ugt` instances, one-hot select) instead of chained `max2` — shallower and Yosys-friendly.
+- **Flop reduction**: register the CSA-reduced operand vector rather than the aligned mantissas; register `sum_c` (abs) instead of `sum_result` plus a negate path.
+- **Merged round+negate in the encoder**: `body = (val ^ {sign}) + (round_value ^ sign)` replaces separate round-add and negate.
+- **Explicit Sklansky prefix adder** (`padd`) for the final 20-bit add, and a prefix incrementer (`pinc`) for the abs step — both beat Yosys's ripple mapping from `+`.
+
+### 3. What didn't work / regressions
+- **Schedule re-splits (v5–v9) all regressed.** Moving the diff/clamp (`max - e_i`) out of S2 into S3 or into S1 shifted the bottleneck; each attempt landed 689k–772k. The v4 split (S2 = max tree + shift amounts, S3 = align+mask+4 CSA levels, S4 = 2 CSA + add + abs) was the balanced point.
+- **`design_v5` decoder "optimization"**: changing the decoder's regime drop from `operand << regime_bits` to `>>` was wrong (must be left shift) — reverted.
+- **`design_v6`/`v9` bugs found and fixed**: encoder clamp value (14 → 16), 5-bit shift amount needed bit 4, `negpc` concatenation had a zero-width replication that silently dropped the `<<14`, and `psub` needed a proper carry-in.
+- **Verilator internal error** on 2-D packed arrays (`logic [4:0][18:0] g`) — flattened to `logic [19*6-1:0]`.
+- **`target_delay` sweeps (500, 1000, 250)**: no effect on the winning v4 (delay stayed ~772–976 ps; Yosys ignores the constraint and just maps to a fixed ASAP7 library, so area/delay are essentially target-independent here). Not worth further sweeping.
+- **`lzc19` thermometer counter** gave no gain over the generic `lzc` — the bottleneck is not the LZC.
+
+### 4. Lessons learned
+- **The dominant delay is structural**: the reference's comparator tree was the critical path; replacing it with a max tree was worth ~140 ps. After that, the bottleneck is the align shift chain (`max - e_i` → clamp → 14-bit barrel shift), which is inherently ~4–5 gate levels.
+- **A balanced schedule matters more than any single block optimization.** The 5 pipe stages are fixed and the total logic delay across stages is roughly fixed, so ADP ≈ area × max-stage-delay; every re-split either overloads S3 or leaves S2/S4 idle. v4's split is close to optimal.
+- **Verify small semantic equivalences explicitly** (the decoder shift direction, the popcount correction shift amount) — they're the kind of thing that silently breaks 90% of vectors.
+- Next time: start from `design_v4.sv`, and try only *local* improvements (e.g. a shallower clamp — saturating the diff with a 4-bit mux instead of OR-reducing the top bits, or moving the popcount out of S3 into S2) rather than global reschedules, since reschedules consistently lost.
